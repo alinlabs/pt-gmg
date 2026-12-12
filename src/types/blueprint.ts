@@ -1,0 +1,321 @@
+export type BlueprintDivisiId = 'gmg_technology' | 'ruangkarya';
+
+export type SkemaKomersialId =
+  | 'jual_putus_tender'
+  | 'sewa_rental'
+  | 'software_custom'
+  | 'kemitraan_subkon';
+
+export interface BlueprintKatalogSubItem {
+  nama: string;
+  ringkas: string;
+  detail: string;
+  contohVendor?: string[];
+  unggulanProdukGmg?: boolean;
+}
+
+export interface BlueprintKatalogKelompok {
+  id: string;
+  kode: string;
+  kategori: 'hardware' | 'software' | 'konstruksi_interior';
+  judul: string;
+  ringkas: string;
+  items: BlueprintKatalogSubItem[];
+}
+
+export interface BlueprintDivisi {
+  id: BlueprintDivisiId;
+  namaBrand: string;
+  subjudul: string;
+  tagline: string;
+  positioning: string;
+  comproFokus: string;
+  dokumenResmiCatatan: string;
+  kelompok: BlueprintKatalogKelompok[];
+}
+
+export interface BlueprintSkemaKomersial {
+  id: SkemaKomersialId;
+  judul: string;
+  badge: string;
+  ringkas: string;
+  detail: string;
+  targetSegmen: string;
+}
+
+export interface BlueprintSinergiCrossSelling {
+  id: string;
+  pintuMasuk: string;
+  divisiAsal: BlueprintDivisiId;
+  peluangLanjutan: string;
+  daftarProdukItTerkait: string[];
+  skemaKemitraan: string;
+}
+
+export interface BlueprintKbliItem {
+  kode: string;
+  nama: string;
+  divisi: BlueprintDivisiId;
+  catatan: string;
+}
+
+export interface BlueprintLegalChecklistSeed {
+  id: string;
+  komponen: string;
+  targetTindakan: string;
+  pic: string;
+  tenggatWaktu: 'Minggu 1' | 'Minggu 2';
+  kondisiAwal: string;
+}
+
+export interface BlueprintLegalChecklistItem extends BlueprintLegalChecklistSeed {
+  kondisiSaatIni: string;
+  status: 'belum' | 'proses' | 'selesai';
+  catatan: string;
+  updatedAtIso: string;
+  updatedByEmail: string | null;
+}
+
+export type CrmKategoriRecord =
+  | 'calon_pelanggan'
+  | 'pelanggan'
+  | 'mitra_strategis';
+
+export interface CrmRecord {
+  id: string;
+  kategori: CrmKategoriRecord;
+  namaEntitas: string;
+  industri: string;
+  kotaProvinsi: string;
+  kontakPic: string;
+  divisiMinat: BlueprintDivisiId;
+  skemaMinat: SkemaKomersialId;
+  statusPipeline:
+    | 'prospek_baru'
+    | 'presentasi_penawaran'
+    | 'negosiasi'
+    | 'aktif_kerjasama'
+    | 'mitra_siap';
+  estimasiNilaiJutaRp: number;
+  historyKerjasama: string;
+  isPerusahaanBesar: boolean;
+  apnNote: string;
+  dukunganMitra: string;
+  createdByUserId: string;
+  createdByNama: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type StatusPengajuanHarga = 'pending_approval' | 'approved' | 'rejected';
+
+export interface PricingRequestRecord {
+  id: string;
+  nomorReferensi: string;
+  judulProyek: string;
+  namaKlien: string;
+  divisi: BlueprintDivisiId;
+  skema: SkemaKomersialId;
+  rincianItem: string;
+  estimasiHppRp: number;
+  hargaPenawaranRp: number;
+  marginPersen: number;
+  status: StatusPengajuanHarga;
+  catatanSales: string;
+  catatanApproval: string;
+  submittedByUserId: string;
+  submittedByNama: string;
+  approvedByNama: string | null;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type JenisDokumenBisnis =
+  | 'quotation'
+  | 'purchase_order'
+  | 'invoice'
+  | 'delivery_order';
+
+export interface LeanFinanceEntry {
+  id: string;
+  tanggal: string;
+  jenis: 'pemasukan' | 'pengeluaran';
+  kategoriPos:
+    | 'Proyek / PO Klien'
+    | 'Sewa / Maintenance'
+    | 'Biaya Legal & Pajak'
+    | 'Biaya Kantor & Digital'
+    | 'Biaya Pemasaran & Transport'
+    | 'Gaji / Fee Tim Inti'
+    | 'HPP / Subkontraktor';
+  divisi: BlueprintDivisiId | 'korporat';
+  deskripsi: string;
+  nominalRp: number;
+  referensiDokumen: string;
+  recordedByNama: string;
+  createdAtIso: string;
+}
+
+export interface BudgetPlanRow {
+  id: string;
+  pos: string;
+  tipe: 'biaya' | 'target_omzet';
+  keterangan: string;
+  anggaranRp?: number;
+  bulan1Rp: number;
+  bulan2Rp: number;
+  bulan3Rp: number;
+  custom?: boolean;
+  updatedAtIso?: string;
+}
+
+export interface GtmMonthPlan {
+  id: 'bulan_1' | 'bulan_2' | 'bulan_3';
+  judul: string;
+  fokus: string;
+  targetAktivitas: string;
+  targetOutput: string;
+  status: 'belum_mulai' | 'berjalan' | 'selesai';
+  progresPersen: number;
+  catatanLapangan: string;
+}
+
+export interface SopKpiUnit {
+  id: string;
+  departemen: string;
+  ringkasSop: string[];
+  kpiUtama: string[];
+  picPeran: string;
+}
+
+export interface LndModule {
+  id: string;
+  judul: string;
+  divisi: BlueprintDivisiId | 'lintas_divisi';
+  durasi: string;
+  ringkas: string;
+  materiInti: string[];
+}
+
+export type MilestoneFase =
+  | 'Legalitas & Pajak'
+  | 'Operasional & Infrastruktur'
+  | 'Komersial & 90 Hari'
+  | 'Target Internal';
+
+export type MilestoneStatus = 'belum' | 'proses' | 'tercapai';
+
+export interface MilestoneChecklistItem {
+  id: string;
+  fase: MilestoneFase;
+  judul: string;
+  deskripsi: string;
+  pic: string;
+  targetWaktu: string;
+  status: MilestoneStatus;
+  progresPersen: number;
+  buktiPencapaian: string;
+  custom?: boolean;
+  updatedAtIso: string;
+  updatedByNama: string | null;
+}
+
+export type CatatanUmumKategori =
+  | 'Rapat & Koordinasi'
+  | 'Keputusan Manajemen'
+  | 'Operasional Lapangan'
+  | 'Tindak Lanjut Klien'
+  | 'Umum';
+
+export type CatatanUmumStatus = 'terbuka' | 'selesai' | 'arsip';
+
+export interface CatatanUmumRecord {
+  id: string;
+  judul: string;
+  kategori: CatatanUmumKategori;
+  isi: string;
+  prioritas: 'normal' | 'penting';
+  disematkan: boolean;
+  status: CatatanUmumStatus;
+  ditulisOlehUserId: string;
+  ditulisOlehNama: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type DokumenFilingKategori =
+  | 'Legalitas & Akta'
+  | 'Pajak & PKP'
+  | 'Keuangan & Bank'
+  | 'Kontrak, PO & Invoice'
+  | 'Operasional & SOP'
+  | 'Umum';
+
+export type DokumenFilingStatus = 'aktif' | 'verifikasi' | 'arsip';
+
+export interface DokumenFilingRecord {
+  id: string;
+  judul: string;
+  kategoriRak: DokumenFilingKategori;
+  nomorDokumen: string;
+  tanggalDokumen: string;
+  divisi: BlueprintDivisiId | 'korporat';
+  ringkasan: string;
+  namaFile: string | null;
+  ukuranByte: number | null;
+  mimeType: string | null;
+  mediaId: string | null;
+  urlBerkas: string | null;
+  statusFiling: DokumenFilingStatus;
+  diarsipOlehNama: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type PelangganProjectKey =
+  | 'crm'
+  | 'hris'
+  | 'finance'
+  | 'it_produk'
+  | 'cetakan'
+  | 'printing_mesin';
+
+export type PelangganProjectStatus =
+  | 'belum'
+  | 'ditawarkan'
+  | 'proses'
+  | 'disetujui'
+  | 'ditolak';
+
+export interface PelangganProjectProgressLog {
+  id: string;
+  status: PelangganProjectStatus;
+  detail: string;
+  estimasiNilaiRp?: number;
+  olehNama: string;
+  createdAtIso: string;
+}
+
+export interface PelangganProjectItem {
+  key: PelangganProjectKey;
+  status: PelangganProjectStatus;
+  detailProgress: string;
+  estimasiNilaiRp?: number;
+  updatedAtIso: string;
+  updatedByNama: string | null;
+  riwayat: PelangganProjectProgressLog[];
+}
+
+export interface PelangganRecord {
+  id: string;
+  namaPelanggan: string;
+  industriPerusahaan: string;
+  kontak: string;
+  namaPic: string;
+  jabatanPic: string;
+  catatanUmum: string;
+  projects: Record<PelangganProjectKey, PelangganProjectItem>;
+  createdByNama: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}

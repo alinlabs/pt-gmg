@@ -1,0 +1,610 @@
+import type { PelangganRecord } from '@/types/blueprint';
+
+export const BLUEPRINT_PELANGGAN_SEED: readonly PelangganRecord[] = [
+  {
+    id: 'plg-seed-nusantara-logistik',
+    namaPelanggan: 'PT Nusantara Logistik Terpadu',
+    industriPerusahaan: 'Logistik & Pergudangan',
+    kontak: '0812-8490-3310 / procurement@nusantaralogistik.co.id',
+    namaPic: 'Budi Santoso',
+    jabatanPic: 'Head of Operations & IT',
+    catatanUmum:
+      'Memiliki 3 gudang distribusi di Jabodetabek & Karawang. Siklus pengadaan tahunan dibuka Q1.',
+    createdByNama: 'Harry Manaek Gultom',
+    createdAtIso: '2026-12-01T08:00:00.000Z',
+    updatedAtIso: '2026-12-10T09:30:00.000Z',
+    projects: {
+      crm: {
+        key: 'crm',
+        status: 'proses',
+        detailProgress:
+          'Demo modul pipeline B2B selesai pada 8 Des. Tim operasional meminta penyesuaian alur tracking armada dan jadwal follow-up teknisi.',
+        estimasiNilaiRp: 48_000_000,
+        updatedAtIso: '2026-12-10T09:30:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-crm-2',
+            status: 'proses',
+            detail:
+              'Demo modul pipeline B2B selesai pada 8 Des. Tim operasional meminta penyesuaian alur tracking armada dan jadwal follow-up teknisi.',
+            estimasiNilaiRp: 48_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T09:30:00.000Z',
+          },
+          {
+            id: 'log-plg1-crm-1',
+            status: 'ditawarkan',
+            detail:
+              'Presentasi awal solusi CRM & integrasi laporan harian ke Bapak Budi Santoso.',
+            estimasiNilaiRp: 45_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-02T10:15:00.000Z',
+          },
+        ],
+      },
+      hris: {
+        key: 'hris',
+        status: 'disetujui',
+        detailProgress:
+          'PO ditandatangani untuk 120 karyawan shift gudang termasuk integrasi 3 mesin absensi biometrik.',
+        estimasiNilaiRp: 62_000_000,
+        updatedAtIso: '2026-12-09T14:20:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-hris-1',
+            status: 'disetujui',
+            detail:
+              'PO ditandatangani untuk 120 karyawan shift gudang termasuk integrasi 3 mesin absensi biometrik.',
+            estimasiNilaiRp: 62_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-09T14:20:00.000Z',
+          },
+        ],
+      },
+      finance: {
+        key: 'finance',
+        status: 'ditawarkan',
+        detailProgress:
+          'Quotation modul Finance & rekonsiliasi invoice dikirim; menunggu review Direktur Keuangan setelah implementasi HRIS berjalan.',
+        estimasiNilaiRp: 38_000_000,
+        updatedAtIso: '2026-12-07T11:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-fin-1',
+            status: 'ditawarkan',
+            detail:
+              'Quotation modul Finance & rekonsiliasi invoice dikirim; menunggu review Direktur Keuangan setelah implementasi HRIS berjalan.',
+            estimasiNilaiRp: 38_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-07T11:00:00.000Z',
+          },
+        ],
+      },
+      it_produk: {
+        key: 'it_produk',
+        status: 'disetujui',
+        detailProgress:
+          'Pengadaan 12 unit PC AIO admin gudang dan penarikan kabel LAN + Wi-Fi 6 titik selesai disepakati.',
+        estimasiNilaiRp: 145_000_000,
+        updatedAtIso: '2026-12-08T16:45:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-it-1',
+            status: 'disetujui',
+            detail:
+              'Pengadaan 12 unit PC AIO admin gudang dan penarikan kabel LAN + Wi-Fi 6 titik selesai disepakati.',
+            estimasiNilaiRp: 145_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-08T16:45:00.000Z',
+          },
+        ],
+      },
+      cetakan: {
+        key: 'cetakan',
+        status: 'ditolak',
+        detailProgress:
+          'Kebutuhan stiker barcode & label gudang saat ini masih diikat kontrak vendor cetak lokal hingga pertengahan 2027.',
+        updatedAtIso: '2026-12-05T13:10:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-cet-1',
+            status: 'ditolak',
+            detail:
+              'Kebutuhan stiker barcode & label gudang saat ini masih diikat kontrak vendor cetak lokal hingga pertengahan 2027.',
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-05T13:10:00.000Z',
+          },
+        ],
+      },
+      printing_mesin: {
+        key: 'printing_mesin',
+        status: 'proses',
+        detailProgress:
+          'Survei volume cetak surat jalan selesai (rata-rata 8.500 lembar/bulan). Sedang finalisasi draf kontrak sewa 2 unit MFP.',
+        estimasiNilaiRp: 36_000_000,
+        updatedAtIso: '2026-12-10T08:15:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg1-pm-1',
+            status: 'proses',
+            detail:
+              'Survei volume cetak surat jalan selesai (rata-rata 8.500 lembar/bulan). Sedang finalisasi draf kontrak sewa 2 unit MFP.',
+            estimasiNilaiRp: 36_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T08:15:00.000Z',
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: 'plg-seed-yayasan-pelita',
+    namaPelanggan: 'Yayasan Pendidikan Pelita Bangsa',
+    industriPerusahaan: 'Pendidikan (Sekolah & Kampus)',
+    kontak: '0811-9034-772 / sarpras@pelitabangsa.sch.id',
+    namaPic: 'Ratna Wijaya',
+    jabatanPic: 'Manajer Sarana & Prasarana',
+    catatanUmum:
+      'Mengelola 2 gedung sekolah terpadu di Bekasi. Fokus modernisasi ruang kelas digital.',
+    createdByNama: 'Harry Manaek Gultom',
+    createdAtIso: '2026-11-26T09:00:00.000Z',
+    updatedAtIso: '2026-12-09T11:20:00.000Z',
+    projects: {
+      crm: {
+        key: 'crm',
+        status: 'ditawarkan',
+        detailProgress:
+          'Penawaran CRM penerimaan siswa baru (PPDB) dan follow-up orang tua dikirimkan via email resmi yayasan.',
+        estimasiNilaiRp: 32_000_000,
+        updatedAtIso: '2026-12-04T10:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg2-crm-1',
+            status: 'ditawarkan',
+            detail:
+              'Penawaran CRM penerimaan siswa baru (PPDB) dan follow-up orang tua dikirimkan via email resmi yayasan.',
+            estimasiNilaiRp: 32_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-04T10:00:00.000Z',
+          },
+        ],
+      },
+      hris: {
+        key: 'hris',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-11-26T09:00:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+      finance: {
+        key: 'finance',
+        status: 'ditolak',
+        detailProgress:
+          'Yayasan sudah menggunakan sistem SPP terintegrasi bank daerah dan belum berencana mengganti dalam waktu dekat.',
+        updatedAtIso: '2026-12-03T15:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg2-fin-1',
+            status: 'ditolak',
+            detail:
+              'Yayasan sudah menggunakan sistem SPP terintegrasi bank daerah dan belum berencana mengganti dalam waktu dekat.',
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-03T15:00:00.000Z',
+          },
+        ],
+      },
+      it_produk: {
+        key: 'it_produk',
+        status: 'proses',
+        detailProgress:
+          'Pengadaan 6 unit Interactive Flat Panel (IFP) 75 inci + Aplikasi Pendidikan GMG tahap negosiasi termin pembayaran 2 tahap.',
+        estimasiNilaiRp: 210_000_000,
+        updatedAtIso: '2026-12-09T11:20:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg2-it-1',
+            status: 'proses',
+            detail:
+              'Pengadaan 6 unit Interactive Flat Panel (IFP) 75 inci + Aplikasi Pendidikan GMG tahap negosiasi termin pembayaran 2 tahap.',
+            estimasiNilaiRp: 210_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-09T11:20:00.000Z',
+          },
+        ],
+      },
+      cetakan: {
+        key: 'cetakan',
+        status: 'disetujui',
+        detailProgress:
+          'Order cetak buku tahunan, brosur PPDB, dan huruf timbul akrilik gerbang utama sudah masuk jadwal produksi RuangKarya.',
+        estimasiNilaiRp: 42_000_000,
+        updatedAtIso: '2026-12-06T14:15:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg2-cet-1',
+            status: 'disetujui',
+            detail:
+              'Order cetak buku tahunan, brosur PPDB, dan huruf timbul akrilik gerbang utama sudah masuk jadwal produksi RuangKarya.',
+            estimasiNilaiRp: 42_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-06T14:15:00.000Z',
+          },
+        ],
+      },
+      printing_mesin: {
+        key: 'printing_mesin',
+        status: 'ditawarkan',
+        detailProgress:
+          'Penawaran paket rental 2 unit mesin fotokopi ruang tata usaha & penggandaan soal ujian sudah dikirim ke Ibu Ratna.',
+        estimasiNilaiRp: 28_000_000,
+        updatedAtIso: '2026-12-08T09:40:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg2-pm-1',
+            status: 'ditawarkan',
+            detail:
+              'Penawaran paket rental 2 unit mesin fotokopi ruang tata usaha & penggandaan soal ujian sudah dikirim ke Ibu Ratna.',
+            estimasiNilaiRp: 28_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-08T09:40:00.000Z',
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: 'plg-seed-surya-manufaktur',
+    namaPelanggan: 'PT Surya Karya Manufaktur',
+    industriPerusahaan: 'Manufaktur Komponen Otomotif',
+    kontak: '0813-7721-5409 / ga.it@suryakarya.co.id',
+    namaPic: 'Hendra Gunawan',
+    jabatanPic: 'Plant & GA Manager',
+    catatanUmum:
+      'Pabrik di Cikarang dengan 280 karyawan. Membutuhkan kepatuhan faktur pajak PKP dan dukungan SLA onsite.',
+    createdByNama: 'Harry Manaek Gultom',
+    createdAtIso: '2026-11-28T07:30:00.000Z',
+    updatedAtIso: '2026-12-11T10:05:00.000Z',
+    projects: {
+      crm: {
+        key: 'crm',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-11-28T07:30:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+      hris: {
+        key: 'hris',
+        status: 'proses',
+        detailProgress:
+          'Uji coba perhitungan lembur 3 shift pabrik & ekspor slip gaji sedang dievaluasi tim HR pabrik.',
+        estimasiNilaiRp: 85_000_000,
+        updatedAtIso: '2026-12-11T10:05:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg3-hris-1',
+            status: 'proses',
+            detail:
+              'Uji coba perhitungan lembur 3 shift pabrik & ekspor slip gaji sedang dievaluasi tim HR pabrik.',
+            estimasiNilaiRp: 85_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-11T10:05:00.000Z',
+          },
+        ],
+      },
+      finance: {
+        key: 'finance',
+        status: 'proses',
+        detailProgress:
+          'Diskusi kebutuhan modul pencatatan biaya produksi & kontrol kas kecil operasional antar divisi.',
+        estimasiNilaiRp: 55_000_000,
+        updatedAtIso: '2026-12-09T13:30:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg3-fin-1',
+            status: 'proses',
+            detail:
+              'Diskusi kebutuhan modul pencatatan biaya produksi & kontrol kas kecil operasional antar divisi.',
+            estimasiNilaiRp: 55_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-09T13:30:00.000Z',
+          },
+        ],
+      },
+      it_produk: {
+        key: 'it_produk',
+        status: 'ditawarkan',
+        detailProgress:
+          'Proposal pengadaan 1 unit rack server + firewall NGFW + 16 titik CCTV IP area produksi sudah dikirim.',
+        estimasiNilaiRp: 175_000_000,
+        updatedAtIso: '2026-12-10T15:20:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg3-it-1',
+            status: 'ditawarkan',
+            detail:
+              'Proposal pengadaan 1 unit rack server + firewall NGFW + 16 titik CCTV IP area produksi sudah dikirim.',
+            estimasiNilaiRp: 175_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T15:20:00.000Z',
+          },
+        ],
+      },
+      cetakan: {
+        key: 'cetakan',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-11-28T07:30:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+      printing_mesin: {
+        key: 'printing_mesin',
+        status: 'disetujui',
+        detailProgress:
+          'Kontrak jual putus 3 unit printer laser korporat + 1 unit scanner kecepatan tinggi untuk departemen QC disetujui.',
+        estimasiNilaiRp: 64_000_000,
+        updatedAtIso: '2026-12-07T16:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg3-pm-1',
+            status: 'disetujui',
+            detail:
+              'Kontrak jual putus 3 unit printer laser korporat + 1 unit scanner kecepatan tinggi untuk departemen QC disetujui.',
+            estimasiNilaiRp: 64_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-07T16:00:00.000Z',
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: 'plg-seed-kopi-ruang',
+    namaPelanggan: 'Kopi Ruang & Kuliner Group',
+    industriPerusahaan: 'F&B & Ritel Multi-Cabang',
+    kontak: '0818-4510-2299 / ekspansi@kopiruang.id',
+    namaPic: 'Dimas Pratama',
+    jabatanPic: 'Director of Expansion',
+    catatanUmum:
+      'Membuka 4 outlet baru di Jakarta Selatan & Tangerang pada Q1 2027. Pintu masuk melalui RuangKarya.',
+    createdByNama: 'Harry Manaek Gultom',
+    createdAtIso: '2026-12-01T11:00:00.000Z',
+    updatedAtIso: '2026-12-11T15:10:00.000Z',
+    projects: {
+      crm: {
+        key: 'crm',
+        status: 'ditawarkan',
+        detailProgress:
+          'Penawaran CRM loyalitas member & pelacakan komplain outlet lintas cabang dikirimkan untuk pertimbangan Q1.',
+        estimasiNilaiRp: 29_000_000,
+        updatedAtIso: '2026-12-08T10:30:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg4-crm-1',
+            status: 'ditawarkan',
+            detail:
+              'Penawaran CRM loyalitas member & pelacakan komplain outlet lintas cabang dikirimkan untuk pertimbangan Q1.',
+            estimasiNilaiRp: 29_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-08T10:30:00.000Z',
+          },
+        ],
+      },
+      hris: {
+        key: 'hris',
+        status: 'ditawarkan',
+        detailProgress:
+          'Proposal HRIS jadwal shift barista & absensi geolokasi dikirim bersama paket pembukaan cabang baru.',
+        estimasiNilaiRp: 24_000_000,
+        updatedAtIso: '2026-12-08T10:45:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg4-hris-1',
+            status: 'ditawarkan',
+            detail:
+              'Proposal HRIS jadwal shift barista & absensi geolokasi dikirim bersama paket pembukaan cabang baru.',
+            estimasiNilaiRp: 24_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-08T10:45:00.000Z',
+          },
+        ],
+      },
+      finance: {
+        key: 'finance',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-12-01T11:00:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+      it_produk: {
+        key: 'it_produk',
+        status: 'proses',
+        detailProgress:
+          'Cross-selling dari pekerjaan interior: survei titik Wi-Fi, CCTV 4 kamera/outlet, dan perangkat POS selesai dilakukan.',
+        estimasiNilaiRp: 76_000_000,
+        updatedAtIso: '2026-12-11T15:10:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg4-it-1',
+            status: 'proses',
+            detail:
+              'Cross-selling dari pekerjaan interior: survei titik Wi-Fi, CCTV 4 kamera/outlet, dan perangkat POS selesai dilakukan.',
+            estimasiNilaiRp: 76_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-11T15:10:00.000Z',
+          },
+        ],
+      },
+      cetakan: {
+        key: 'cetakan',
+        status: 'disetujui',
+        detailProgress:
+          'SPK disetujui untuk produksi huruf timbul LED neon box 4 outlet, menu board akrilik, dan packaging sleeve cup.',
+        estimasiNilaiRp: 95_000_000,
+        updatedAtIso: '2026-12-10T16:20:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg4-cet-1',
+            status: 'disetujui',
+            detail:
+              'SPK disetujui untuk produksi huruf timbul LED neon box 4 outlet, menu board akrilik, dan packaging sleeve cup.',
+            estimasiNilaiRp: 95_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T16:20:00.000Z',
+          },
+        ],
+      },
+      printing_mesin: {
+        key: 'printing_mesin',
+        status: 'ditolak',
+        detailProgress:
+          'Outlet tidak membutuhkan mesin cetak perkantoran; kebutuhan cetak di kantor pusat sudah tercukupi.',
+        updatedAtIso: '2026-12-06T12:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg4-pm-1',
+            status: 'ditolak',
+            detail:
+              'Outlet tidak membutuhkan mesin cetak perkantoran; kebutuhan cetak di kantor pusat sudah tercukupi.',
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-06T12:00:00.000Z',
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: 'plg-seed-klinik-medika',
+    namaPelanggan: 'Jaringan Klinik Medika Sentosa',
+    industriPerusahaan: 'Kesehatan & Layanan Klinik',
+    kontak: '0812-6004-9188 / operasional@medikasentosa.co.id',
+    namaPic: 'dr. Amelia Kusuma',
+    jabatanPic: 'Operational Director',
+    catatanUmum:
+      'Memiliki 5 cabang klinik pratama. Memprioritaskan integrasi rekam administrasi dan kerapian cabang.',
+    createdByNama: 'Harry Manaek Gultom',
+    createdAtIso: '2026-12-03T09:00:00.000Z',
+    updatedAtIso: '2026-12-11T09:15:00.000Z',
+    projects: {
+      crm: {
+        key: 'crm',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-12-03T09:00:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+      hris: {
+        key: 'hris',
+        status: 'ditawarkan',
+        detailProgress:
+          'Presentasi jadwal jaga dokter, perawat, dan absensi biometrik 5 cabang dikirim melalui email dr. Amelia.',
+        estimasiNilaiRp: 44_000_000,
+        updatedAtIso: '2026-12-11T09:15:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg5-hris-1',
+            status: 'ditawarkan',
+            detail:
+              'Presentasi jadwal jaga dokter, perawat, dan absensi biometrik 5 cabang dikirim melalui email dr. Amelia.',
+            estimasiNilaiRp: 44_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-11T09:15:00.000Z',
+          },
+        ],
+      },
+      finance: {
+        key: 'finance',
+        status: 'proses',
+        detailProgress:
+          'Tim keuangan klinik meninjau alur rekap setoran harian 5 cabang ke dashboard konsolidasi pusat.',
+        estimasiNilaiRp: 48_000_000,
+        updatedAtIso: '2026-12-10T14:50:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg5-fin-1',
+            status: 'proses',
+            detail:
+              'Tim keuangan klinik meninjau alur rekap setoran harian 5 cabang ke dashboard konsolidasi pusat.',
+            estimasiNilaiRp: 48_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T14:50:00.000Z',
+          },
+        ],
+      },
+      it_produk: {
+        key: 'it_produk',
+        status: 'ditawarkan',
+        detailProgress:
+          'Penawaran pengadaan 10 unit PC AIO meja registrasi + router SD-WAN antar cabang dikirim.',
+        estimasiNilaiRp: 112_000_000,
+        updatedAtIso: '2026-12-09T11:30:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg5-it-1',
+            status: 'ditawarkan',
+            detail:
+              'Penawaran pengadaan 10 unit PC AIO meja registrasi + router SD-WAN antar cabang dikirim.',
+            estimasiNilaiRp: 112_000_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-09T11:30:00.000Z',
+          },
+        ],
+      },
+      cetakan: {
+        key: 'cetakan',
+        status: 'proses',
+        detailProgress:
+          'Finalisasi desain signage ruang poli, kartu pasien, dan stiker branding kaca depan untuk 2 cabang baru.',
+        estimasiNilaiRp: 27_500_000,
+        updatedAtIso: '2026-12-10T17:00:00.000Z',
+        updatedByNama: 'Harry Manaek Gultom',
+        riwayat: [
+          {
+            id: 'log-plg5-cet-1',
+            status: 'proses',
+            detail:
+              'Finalisasi desain signage ruang poli, kartu pasien, dan stiker branding kaca depan untuk 2 cabang baru.',
+            estimasiNilaiRp: 27_500_000,
+            olehNama: 'Harry Manaek Gultom',
+            createdAtIso: '2026-12-10T17:00:00.000Z',
+          },
+        ],
+      },
+      printing_mesin: {
+        key: 'printing_mesin',
+        status: 'belum',
+        detailProgress: '',
+        updatedAtIso: '2026-12-03T09:00:00.000Z',
+        updatedByNama: null,
+        riwayat: [],
+      },
+    },
+  },
+];

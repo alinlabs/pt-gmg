@@ -1,0 +1,212 @@
+[
+  {
+    "id": "layanan-sales-marketing",
+    "urutan": 1,
+    "slug": "sales-marketing",
+    "nama": "Sales & Marketing",
+    "ringkasan": "Penyediaan tenaga penjualan profesional sekaligus pengelolaan pemasaran digital lintas kanal sosial dan kampanye periklanan berbayar sesuai sasaran komersial perusahaan.",
+    "konteksKebutuhan": "Banyak organisasi menghadapi tantangan memperoleh tenaga penjualan lapangan yang sesuai karakter produk sekaligus membutuhkan kehadiran digital yang konsisten di kanal sosial dan iklan berbayar. Menggabungkan fungsi sales dan marketing dalam satu koordinasi membantu menjaga keselarasan pesan merek hingga tahap prospek.",
+    "cakupan": [
+      "Direct Sales: penyediaan dan penempatan tenaga penjualan berkompetensi sesuai bidang industri",
+      "Social Media Management: strategi dan pengelolaan konten pada TikTok, Facebook, dan Instagram",
+      "Digital Paid Ads & Reporting: pengelolaan Meta Ads, Google Ads, TikTok Ads, dan evaluasi kinerja berkala"
+    ],
+    "fiturSpesifik": [
+      {
+        "judul": "Direct Sales & Tenaga Penjualan",
+        "deskripsi": "Identifikasi kriteria kompetensi, penyediaan serta penempatan tenaga sales profesional yang disesuaikan dengan produk, target wilayah, dan koordinasi operasional klien.",
+        "saluran": ["Tenaga Sales B2B / B2C", "Koordinasi Target Kerja"]
+      },
+      {
+        "judul": "Pengelolaan Media Sosial",
+        "deskripsi": "Perencanaan kalender konten, penulisan narasi, pengelolaan akun harian, dan penyesuaian format kreatif agar relevan dengan audiens tiap platform.",
+        "saluran": ["TikTok", "Facebook", "Instagram"]
+      },
+      {
+        "judul": "Kampanye Periklanan Digital",
+        "deskripsi": "Penyiapan struktur kampanye, segmentasi audiens, pemantauan anggaran iklan, optimasi materi, serta pelaporan berkala sesuai cakupan kerja yang disepakati.",
+        "saluran": ["Meta Ads", "Google Ads", "TikTok Ads"]
+      }
+    ],
+    "alurKerja": [
+      {
+        "langkah": "01",
+        "judul": "Pemetaan Profil & Sasaran Komersial",
+        "deskripsi": "Meninjau karakteristik produk/layanan, target pasar, kebutuhan tenaga sales, maupun kanal digital yang relevan."
+      },
+      {
+        "langkah": "02",
+        "judul": "Penetapan Ruang Lingkup & Kriteria",
+        "deskripsi": "Menyepakati kompetensi sumber daya sales, pembagian tugas kanal sosial/iklan, alur pelaporan, dan indikator pemantauan kerja."
+      },
+      {
+        "langkah": "03",
+        "judul": "Penempatan & Eksekusi Terkoordinasi",
+        "deskripsi": "Menempatkan tenaga penjualan dan menjalankan pengelolaan kanal sosial serta kampanye iklan digital sesuai kesepakatan."
+      },
+      {
+        "langkah": "04",
+        "judul": "Evaluasi Berkala & Penyesuaian",
+        "deskripsi": "Menyusun laporan aktivitas serta metrik kampanye aktual sebagai dasar penyesuaian materi, saluran, atau koordinasi tim."
+      }
+    ],
+    "keluaranRealistis": [
+      "Tenaga penjualan yang tersaring berdasarkan kebutuhan industri dan alur kerja klien.",
+      "Pengelolaan terstruktur pada kanal TikTok, Facebook, Instagram, Meta Ads, Google Ads, dan TikTok Ads.",
+      "Laporan perkembangan aktivitas penjualan dan kampanye iklan secara berkala untuk evaluasi objektif."
+    ],
+    "sasaranOrganisasi": [
+      "Distributor dan prinsipal yang memperluas cakupan penjualan lapangan",
+      "UMKM dan startup yang membangun kehadiran digital serta akuisisi awal",
+      "Perusahaan swasta yang membutuhkan dukungan tim sales dan pengelolaan iklan terkoordinasi"
+    ],
+    "prasyaratAtauBatasan": [
+      "GMG tidak menjanjikan angka penjualan, konversi, atau ROAS tertentu tanpa kesepakatan kontrak, anggaran iklan aktual, dan data historis.",
+      "Anggaran media/iklan pada platform (Meta, Google, TikTok) dialokasikan secara transparan sesuai kesepakatan."
+    ],
+    "catatanLingkup": null,
+    "seoTitle": "Layanan Sales & Marketing (Direct Sales, Media Sosial, Paid Ads) — GMG",
+    "seoDescription": "Solusi Sales & Marketing terpadu PT Galaksi Mitra Gemilang (GMG): penyediaan tenaga direct sales profesional, pengelolaan TikTok/Instagram/Facebook, serta Meta Ads, Google Ads, dan TikTok Ads.",
+    "status": "published"
+  },
+  {
+    "id": "layanan-software-ai",
+    "urutan": 2,
+    "slug": "software-ai-automation",
+    "nama": "Software & AI Automation",
+    "ringkasan": "Pengembangan website, aplikasi, dan otomasi berbasis teknologi yang dirancang menyesuaikan alur operasional perusahaan.",
+    "konteksKebutuhan": "Organisasi sering kali terhambat oleh proses manual yang tersebar di banyak lembar kerja atau sistem generik yang tidak sesuai alur internal. Perancangan perangkat lunak kustom dan otomasi bertahap membantu menertibkan alur data serta mengurangi pekerjaan administratif berulang.",
+    "cakupan": [
+      "Konsultasi kebutuhan dan perancangan arsitektur sistem",
+      "Pengembangan website perusahaan dan aplikasi web kustom",
+      "Otomasi alur kerja, pengujian, implementasi, dan pemeliharaan"
+    ],
+    "fiturSpesifik": [
+      {
+        "judul": "Website & Aplikasi Web Kustom",
+        "deskripsi": "Perancangan dan pengembangan website korporasi, portal informasi, maupun sistem web internal dengan fokus keterbacaan, keamanan, dan keandalan.",
+        "saluran": ["Website Korporasi", "Sistem Operasional Web"]
+      },
+      {
+        "judul": "Otomasi Alur Kerja & AI",
+        "deskripsi": "Identifikasi proses berulang yang layak diotomatisasi dan integrasi antar-alur kerja terverifikasi untuk membantu efisiensi operasional tim.",
+        "saluran": ["Otomasi Alur Kerja", "Integrasi Sistem"]
+      },
+      {
+        "judul": "Implementasi & Pemeliharaan",
+        "deskripsi": "Pengujian fungsional dan keamanan, peluncuran bertahap, dokumentasi penggunaan, serta dukungan pemeliharaan sesuai cakupan proyek.",
+        "saluran": ["Pengujian & Rilis", "Dukungan Teknis"]
+      }
+    ],
+    "alurKerja": [
+      {
+        "langkah": "01",
+        "judul": "Konsultasi & Audit Alur Operasional",
+        "deskripsi": "Memahami alur kerja saat ini, kendala pengguna, kebutuhan keamanan data, dan integrasi yang benar-benar diperlukan."
+      },
+      {
+        "langkah": "02",
+        "judul": "Perancangan Sistem & Spesifikasi",
+        "deskripsi": "Menyusun struktur halaman, model data, peran pengguna, serta ruang lingkup pengembangan dan jadwal rilis yang realistis."
+      },
+      {
+        "langkah": "03",
+        "judul": "Pengembangan & Pengujian",
+        "deskripsi": "Membangun modul aplikasi secara bertahap disertai pengujian fungsional, responsivitas, validasi data, dan aksesibilitas."
+      },
+      {
+        "langkah": "04",
+        "judul": "Implementasi & Pemeliharaan",
+        "deskripsi": "Pendampingan peluncuran, serah terima dokumentasi, dan pemeliharaan berkelanjutan sesuai kontrak layanan."
+      }
+    ],
+    "keluaranRealistis": [
+      "Website atau aplikasi web yang dibangun sesuai proses bisnis dan identitas organisasi.",
+      "Alur otomatisasi operasional yang teruji dan terdokumentasi agar mudah dipelihara.",
+      "Kontrol akses dan pemisahan peran pengguna yang jelas pada sistem operasional."
+    ],
+    "sasaranOrganisasi": [
+      "UMKM dan startup yang mendigitalkan alur kerja awal",
+      "Perusahaan menengah hingga korporasi yang membutuhkan sistem web kustom",
+      "Organisasi dengan kebutuhan portal informasi terstruktur dan panel pengelolaan terproteksi"
+    ],
+    "prasyaratAtauBatasan": [
+      "Kebutuhan integrasi pihak ketiga (API/layanan eksternal) bergantung pada ketersediaan akses dan dokumentasi sistem tujuan.",
+      "Ketentuan pemeliharaan pasca-rilis ditetapkan terpisah berdasarkan ruang lingkup proyek."
+    ],
+    "catatanLingkup": null,
+    "seoTitle": "Layanan Software & AI Automation (Website, Aplikasi, Otomasi) — GMG",
+    "seoDescription": "Pengembangan website, aplikasi web kustom, dan otomasi alur kerja berbasis teknologi oleh PT Galaksi Mitra Gemilang (GMG) dari tahap konsultasi hingga pemeliharaan.",
+    "status": "published"
+  },
+  {
+    "id": "layanan-oem-tkdn",
+    "urutan": 3,
+    "slug": "oem-white-label-tkdn",
+    "nama": "OEM, White Label & TKDN",
+    "ringkasan": "Fasilitasi kerja sama antara pabrik dan perusahaan untuk pengembangan produk bermerek sendiri, khususnya PC All-in-One dan Interactive Flat Panel (IFP), termasuk pendampingan proses TKDN.",
+    "konteksKebutuhan": "Pemilik merek lokal maupun penyedia pengadaan kerap memerlukan mitra koordinasi yang memahami komunikasi teknis dengan pabrikan sekaligus kesiapan administratif dalam pengadaan perangkat keras bermerek sendiri, termasuk persiapan kelengkapan dokumen terkait proses TKDN.",
+    "cakupan": [
+      "Koordinasi teknis antara pabrik produsen dan pemilik merek",
+      "Fasilitasi pengembangan produk OEM dan White Label (PC All-in-One & IFP)",
+      "Pendampingan persiapan koordinasi dan administrasi proses TKDN"
+    ],
+    "fiturSpesifik": [
+      {
+        "judul": "Penghubung Pabrik & Pemilik Merek",
+        "deskripsi": "Menjembatani komunikasi kebutuhan spesifikasi, kesiapan lini produksi, hingga penyesuaian identitas merek antara prinsipal/pabrikan dan perusahaan klien.",
+        "saluran": ["Skema OEM", "Skema White Label"]
+      },
+      {
+        "judul": "Lini Produk PC All-in-One & IFP",
+        "deskripsi": "Fokus fasilitasi pada perangkat komputasi PC All-in-One dan layar interaktif Interactive Flat Panel (IFP) sesuai kebutuhan pengadaan swasta maupun institusi.",
+        "saluran": ["PC All-in-One", "Interactive Flat Panel (IFP)"]
+      },
+      {
+        "judul": "Pendampingan Administrasi TKDN",
+        "deskripsi": "Bantuan persiapan alur koordinasi serta kelengkapan berkas pendukung dalam proses pengurusan TKDN produk bersama pihak terkait.",
+        "saluran": ["Koordinasi Persiapan", "Kelengkapan Administrasi"]
+      }
+    ],
+    "alurKerja": [
+      {
+        "langkah": "01",
+        "judul": "Penyelarasan Kebutuhan Produk & Merek",
+        "deskripsi": "Mendiskusikan jenis perangkat (PC All-in-One / IFP), rencana volume, spesifikasi dasar, dan sasaran pasar."
+      },
+      {
+        "langkah": "02",
+        "judul": "Koordinasi dengan Mitra Pabrikan",
+        "deskripsi": "Menghubungkan pemilik merek dengan pabrikan untuk meninjau kelayakan teknis, kustomisasi merek, dan kesiapan produksi."
+      },
+      {
+        "langkah": "03",
+        "judul": "Pendampingan Persiapan Dokumen TKDN",
+        "deskripsi": "Membantu menyusun kelengkapan administratif serta alur koordinasi persiapan pengajuan proses TKDN."
+      },
+      {
+        "langkah": "04",
+        "judul": "Tindak Lanjut Pengadaan & Penyerahan",
+        "deskripsi": "Memantau kesiapan pengiriman dan tindak lanjut administrasi sesuai kesepakatan antar pihak."
+      }
+    ],
+    "keluaranRealistis": [
+      "Koordinasi terarah antara perusahaan pemilik merek dan pabrikan produsen PC All-in-One atau IFP.",
+      "Kejelasan dokumen persiapan dan alur kerja sama OEM/White Label yang lebih tertata.",
+      "Pendampingan administratif dalam proses koordinasi TKDN secara transparan."
+    ],
+    "sasaranOrganisasi": [
+      "Pemilik merek teknologi yang ingin menghadirkan lini PC All-in-One atau IFP dengan merek sendiri",
+      "Mitra pengadaan swasta maupun pemasok kebutuhan sektor institusi/pemerintahan",
+      "Distributor perangkat keras yang membutuhkan fasilitasi koordinasi pabrikan"
+    ],
+    "prasyaratAtauBatasan": [
+      "GMG bertindak sebagai penghubung dan pendamping proses koordinasi, bukan lembaga sertifikasi atau penilai resmi TKDN.",
+      "Penilaian, verifikasi lapangan, penentuan nilai persentase, dan penerbitan sertifikat TKDN resmi sepenuhnya dilakukan oleh otoritas serta lembaga survei yang berwenang."
+    ],
+    "catatanLingkup": "GMG berperan sebagai fasilitator dan pendamping koordinasi proses. Penilaian serta penerbitan sertifikat TKDN resmi dilakukan oleh otoritas dan lembaga yang berwenang.",
+    "seoTitle": "Layanan Fasilitasi OEM, White Label (PC AIO & IFP) & Pendampingan TKDN — GMG",
+    "seoDescription": "Fasilitasi kerja sama OEM dan White Label untuk PC All-in-One serta Interactive Flat Panel (IFP), termasuk pendampingan koordinasi proses TKDN bersama PT Galaksi Mitra Gemilang (GMG).",
+    "status": "published"
+  }
+]
