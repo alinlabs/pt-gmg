@@ -1,0 +1,155 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "leaflet/dist/leaflet.css";
+@import "./tokens.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans:
+    "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: var(--warna-latar);
+    color: var(--warna-teks-utama);
+    font-family: var(--font-utama);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    overflow-x: clip;
+    background-color: var(--warna-latar);
+    color: var(--warna-teks-utama);
+    font-size: 1rem;
+    line-height: 1.65;
+    letter-spacing: 0.005em;
+  }
+
+  :root.dark body {
+    letter-spacing: 0.01em;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--warna-focus-ring);
+    outline-offset: 2px;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):focus,
+  input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+  textarea:focus,
+  textarea:focus-visible,
+  select:focus,
+  select:focus-visible {
+    outline: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollbar terkandung di dalam area layout konten (bukan melewati header) */
+.gmg-layout-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--warna-border-kuat) transparent;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--warna-border-kuat);
+  border-radius: 9999px;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--warna-aksen-emas);
+}
+
+@keyframes gmgPanelReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.gmg-panel-reveal {
+  animation: gmgPanelReveal 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Leaflet GeoMarketing Map Integration */
+.leaflet-container {
+  font-family: var(--font-utama);
+  background-color: var(--warna-permukaan-sekunder);
+  color: var(--warna-teks-utama);
+  z-index: 1;
+}
+
+.gmg-leaflet-div-icon {
+  background: transparent;
+  border: none;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background-color: var(--warna-permukaan);
+  color: var(--warna-teks-utama);
+  border: 1px solid var(--warna-border);
+  box-shadow: var(--bayangan-kartu);
+}
+
+.leaflet-popup-content {
+  margin: 12px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.leaflet-control-attribution {
+  background: color-mix(in srgb, var(--warna-permukaan) 88%, transparent) !important;
+  color: var(--warna-teks-muted) !important;
+  font-size: 10px !important;
+}
+
+.leaflet-control-attribution a {
+  color: var(--warna-aksen-emas) !important;
+}
+
