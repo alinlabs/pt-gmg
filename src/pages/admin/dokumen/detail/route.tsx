@@ -1,0 +1,622 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { ExternalLink, Link2, Pencil, Trash2 } from 'lucide-react';
+import type { Route } from './+types/route';
+import {
+  AdminLayout,
+  Alert,
+  BrandLazyLoader,
+  Button,
+  buttonVariants,
+  Card,
+  Input,
+  Modal,
+} from '@/components';
+import {
+  d1RealtimeCache,
+  useSqlRealtimeSubscription,
+} from '@/lib/cloudflare/d1-realtime-cache';
+import {
+  adminNoIndexHeaders,
+  adminNoIndexMeta,
+  requireAdminLoader,
+} from '@/lib/keamanan/admin-route-guard';
+import { canPerformAdminAction } from '@/lib/keamanan/admin-permissions';
+import { adminFetch } from '@/lib/keamanan/admin-session-client';
+import {
+  fetchWorkerHealthStatus,
+  getCloudflareWorkerUrl,
+} from '@/lib/cloudflare/worker-client';
+import {
+  buildGoogleEmbedUrl,
+  getDokumenTipeLabel,
+  normalizeSheetData,
+  validateGoogleAppsScriptUrl,
+  validateGoogleWorkspaceEmbedUrl,
+} from '@/lib/utilitas/google-workspace';
+import { formatTanggalSingkatWib } from '@/lib/utilitas/tanggal';
+import { listDokumenFilingForAdmin } from '@/services/blueprint-portal-store';
+import {
+  deleteLocalFilingDoc,
+  loadOrSeedFilingDocs,
+  saveLocalFilingDoc,
+} from '@/services/local-portal-db';
+import type { DokumenFilingRecord } from '@/types/blueprint';
+import { LocalDocsEditor } from '../components/local-docs-editor';
+import { LocalSheetEditor } from '../components/local-sheet-editor';
+
+export function meta() {
+  return adminNoIndexMeta('Ruang Kerja Dokumen — G-Drive');
+}
+
+export function headers() {
+  return adminNoIndexHeaders();
+}
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const session = requireAdminLoader(request, 'filing:read');
+  const res = listDokumenFilingForAdmin(session);
+  const health = getCloudflareWorkerUrl()
+    ? await fetchWorkerHealthStatus()
+    : null;
+  const appsScriptConfigured = health
+    ? health.gdriveSiap
+    : Boolean(validateGoogleAppsScriptUrl(process.env.GOOGLE_APPS_SCRIPT_URL));
+  return {
+    user: session.user,
+    items: res.ok ? res.items : [],
+    canWrite: canPerformAdminAction(session.user, 'filing:write'),
+    appsScriptConfigured,
+  };
+}
+
+function getSafeEmbedUrl(doc: DokumenFilingRecord): string | null {
+  const kind = doc.tipe === 'sheets' ? 'sheets' : doc.tipe === 'docs' ? 'docs' : undefined;
+  if (!kind) return null;
+
+  if (doc.googleFileId) {
+    const built = buildGoogleEmbedUrl(doc.googleFileId, kind);
+    if (built) return built;
+  }
+  const candidate = doc.googleEmbedUrl || doc.urlBerkas;
+  if (candidate) {
+    const checked = validateGoogleWorkspaceEmbedUrl(candidate, kind);
+    if (checked.ok) return checked.embedUrl;
+  }
+  return null;
+}
+
+export default function AdminDokumenDetailPage({
+  loaderData,
+}: Route.ComponentProps) {
+  const {
+    user,
+    items: initialSeed,
+    canWrite,
+    appsScriptConfigured,
+  } = loaderData;
+  const { id } = useParams();
+  const navigate = useNavigate();
+
+  const [loading, setLoading] = useState(true);
+  const [doc, setDoc] = useState<DokumenFilingRecord | null>(null);
+  const [docsContent, setDocsContent] = useState('');
+  const [sheetRows, setSheetRows] = useState<string[][]>(() =>
+    normalizeSheetData(null, 18, 8),
+  );
+  const [isDirty, setIsDirty] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
+  const [useLocalMode, setUseLocalMode] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const [linkModalOpen, setLinkModalOpen] = useState(false);
+  const [linkInput, setLinkInput] = useState('');
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    loadOrSeedFilingDocs(initialSeed)
+      .then((loaded) => {
+        if (!active) return;
+        const found = loaded.find((item) => item.id === id) ?? null;
+        setDoc(found);
+        if (found) {
+          setDocsContent(found.kontenDocs ?? '');
+          setSheetRows(normalizeSheetData(found.kontenSheet, 18, 8));
+          setLastSavedLabel(
+            formatTanggalSingkatWib(found.updatedAtIso || found.createdAtIso),
+          );
+          setLinkInput(found.urlBerkas ?? '');
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoading(false);
+        setFeedback({
+          ok: false,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Gagal memuat dokumen dari SQL D1.',
+        });
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialSeed, id]);
+
+  useSqlRealtimeSubscription(['dokumen_gdrive'], () => {
+    const snap = d1RealtimeCache.getCachedSnapshot('dokumen_gdrive');
+    if (!snap || !id) return;
+    const latest = snap.find((item) => item.id === id) ?? null;
+    if (latest) {
+      setDoc(latest);
+      if (!isDirty) {
+        setDocsContent(latest.kontenDocs ?? '');
+        setSheetRows(normalizeSheetData(latest.kontenSheet, 18, 8));
+        setLastSavedLabel(
+          formatTanggalSingkatWib(latest.updatedAtIso || latest.createdAtIso),
+        );
+      }
+    }
+  });
+
+  const tipe = doc?.tipe ?? 'file';
+  const isSheet = tipe === 'sheets';
+  const safeEmbedUrl = doc ? getSafeEmbedUrl(doc) : null;
+  const showingEmbed = Boolean(safeEmbedUrl && !useLocalMode);
+
+  async function handleSaveLocalContent() {
+    if (!doc || !canWrite || isSaving) return;
+    setIsSaving(true);
+    setFeedback(null);
+    const nowIso = new Date().toISOString();
+    const updated: DokumenFilingRecord = {
+      ...doc,
+      kontenDocs: isSheet ? doc.kontenDocs : docsContent,
+      kontenSheet: isSheet ? sheetRows : doc.kontenSheet,
+      updatedAtIso: nowIso,
+    };
+
+    if (doc.googleFileId) {
+      try {
+        const res = await adminFetch('/api/admin/gdrive-apps-script', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            isSheet
+              ? {
+                  action: 'update_sheet',
+                  fileId: doc.googleFileId,
+                  title: doc.judul,
+                  rows: sheetRows,
+                }
+              : {
+                  action: 'update_doc',
+                  fileId: doc.googleFileId,
+                  title: doc.judul,
+                  content: docsContent,
+                },
+          ),
+        });
+        const payload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          message?: string;
+          pesan?: string;
+        } | null;
+        if (!res.ok || !payload?.ok) {
+          setIsSaving(false);
+          setFeedback({
+            ok: false,
+            message:
+              payload?.message ||
+              payload?.pesan ||
+              `Gagal menyimpan perubahan ke Google ${isSheet ? 'Sheets' : 'Docs'} (HTTP ${res.status}).`,
+          });
+          return;
+        }
+      } catch {
+        setIsSaving(false);
+        setFeedback({
+          ok: false,
+          message: 'Koneksi ke Google Apps Script terputus. Perubahan belum tersimpan.',
+        });
+        return;
+      }
+    }
+
+    try {
+      await saveLocalFilingDoc(updated);
+      setDoc(updated);
+      setIsDirty(false);
+      setIsSaving(false);
+      setLastSavedLabel(formatTanggalSingkatWib(nowIso));
+      setFeedback({
+        ok: true,
+        message: `${isSheet ? 'Spreadsheet' : 'Dokumen'} "${updated.judul}" tersimpan.`,
+      });
+    } catch (err) {
+      setIsSaving(false);
+      setFeedback({
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pembaruan ke SQL D1.',
+      });
+    }
+  }
+
+  async function handleSaveGoogleLink(event: FormEvent) {
+    event.preventDefault();
+    if (!doc || !canWrite) return;
+
+    const expectedKind = isSheet ? 'sheets' : 'docs';
+    const checked = validateGoogleWorkspaceEmbedUrl(linkInput, expectedKind);
+    if (!checked.ok) {
+      setLinkError(checked.message);
+      return;
+    }
+
+    setLinkError(null);
+    setIsSaving(true);
+    const updated: DokumenFilingRecord = {
+      ...doc,
+      googleFileId: checked.fileId,
+      googleEmbedUrl: checked.embedUrl,
+      urlBerkas: checked.url,
+      sumber: 'google_apps_script',
+      updatedAtIso: new Date().toISOString(),
+    };
+    try {
+      await saveLocalFilingDoc(updated);
+      setDoc(updated);
+      setUseLocalMode(false);
+      setLinkModalOpen(false);
+      setIsSaving(false);
+      setFeedback({
+        ok: true,
+        message: `Tautan Google ${isSheet ? 'Sheets' : 'Docs'} berhasil dihubungkan.`,
+      });
+    } catch (err) {
+      setLinkError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal menyimpan tautan dokumen ke SQL D1.',
+      );
+      setIsSaving(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!doc || !canWrite || isSaving) return;
+    setIsSaving(true);
+
+    if (doc.googleFileId) {
+      try {
+        const res = await adminFetch('/api/admin/gdrive-apps-script', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'delete',
+            fileId: doc.googleFileId,
+          }),
+        });
+        const payload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          message?: string;
+          pesan?: string;
+        } | null;
+        if (!res.ok || !payload?.ok) {
+          setDeleteOpen(false);
+          setIsSaving(false);
+          setFeedback({
+            ok: false,
+            message:
+              payload?.message ||
+              payload?.pesan ||
+              'Gagal menghapus berkas dari Google Drive.',
+          });
+          return;
+        }
+      } catch {
+        setDeleteOpen(false);
+        setIsSaving(false);
+        setFeedback({
+          ok: false,
+          message: 'Koneksi ke Google Apps Script gagal saat menghapus berkas.',
+        });
+        return;
+      }
+    }
+
+    try {
+      await deleteLocalFilingDoc(doc);
+      navigate('/admin/dokumen', {
+        state: {
+          feedback: {
+            ok: true,
+            message: `"${doc.judul}" dihapus dari Google Drive & SQL D1.`,
+          },
+        },
+      });
+    } catch (err) {
+      setDeleteOpen(false);
+      setIsSaving(false);
+      setFeedback({
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghapus dokumen dari SQL D1.',
+      });
+    }
+  }
+
+  return (
+    <AdminLayout
+      user={user}
+      backHref="/admin/dokumen"
+      backLabel="Kembali ke G-Drive"
+      title={doc?.judul ?? 'Ruang Kerja Dokumen'}
+      subtitle={
+        doc
+          ? `${doc.kategoriRak} · ${getDokumenTipeLabel(doc.tipe)}`
+          : undefined
+      }
+      flushContent
+      actions={
+        doc ? (
+          <div className="flex items-center gap-2">
+            {doc.urlBerkas && (
+              <a
+                href={doc.urlBerkas}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={buttonVariants({ variant: 'outline', size: 'sm' })}
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Tab Baru</span>
+              </a>
+            )}
+            {canWrite && (
+              <>
+                <Link
+                  to={`/admin/dokumen/ubah/${doc.id}`}
+                  state={{
+                    backTo: `/admin/dokumen/${doc.id}`,
+                    backLabel: 'Kembali ke Ruang Kerja Dokumen',
+                  }}
+                  className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Ubah</span>
+                </Link>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDeleteOpen(true)}
+                  aria-label="Hapus dokumen"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              </>
+            )}
+          </div>
+        ) : undefined
+      }
+    >
+      {feedback && !feedback.ok && (
+        <div className="shrink-0 border-b border-[var(--warna-border)] bg-[var(--warna-permukaan)] px-4 py-2">
+          <Alert variant="error" onDismiss={() => setFeedback(null)}>
+            {feedback.message}
+          </Alert>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="flex flex-1 items-center justify-center p-8">
+          <BrandLazyLoader mode="block" size="md" label="Memuat ruang kerja dokumen..." />
+        </div>
+      ) : !doc ? (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Card className="max-w-md space-y-4 p-8 text-center">
+            <p className="text-sm text-[var(--warna-teks-sekunder)]">
+              Dokumen tidak ditemukan atau sudah dihapus.
+            </p>
+            <Link
+              to="/admin/dokumen"
+              className={buttonVariants({ variant: 'outline' })}
+            >
+              Kembali ke G-Drive
+            </Link>
+          </Card>
+        </div>
+      ) : showingEmbed && safeEmbedUrl ? (
+        <div className="flex h-full min-h-0 flex-1 flex-col">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warna-border)] bg-[var(--warna-permukaan)] px-4 py-1.5 text-xs">
+            <span className="text-[var(--warna-teks-muted)]">
+              Tampilan langsung Google {isSheet ? 'Sheets' : 'Docs'}
+            </span>
+            <div className="flex items-center gap-2">
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLinkInput(doc.urlBerkas ?? '');
+                    setLinkError(null);
+                    setLinkModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 font-medium text-[var(--warna-teks-sekunder)] hover:text-[var(--warna-aksen-emas)] cursor-pointer"
+                >
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Ganti Tautan
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setUseLocalMode(true)}
+                className="font-medium text-[var(--warna-aksen-emas)] hover:underline cursor-pointer"
+              >
+                Editor Lokal
+              </button>
+            </div>
+          </div>
+          <iframe
+            src={safeEmbedUrl}
+            title={doc.judul}
+            data-testid="google-workspace-iframe"
+            className="min-h-0 w-full flex-1 border-0 bg-white"
+            allow="clipboard-read; clipboard-write"
+          />
+        </div>
+      ) : isSheet ? (
+        <LocalSheetEditor
+          title={doc.judul}
+          rows={sheetRows}
+          onChange={(next) => {
+            setSheetRows(next);
+            setIsDirty(true);
+          }}
+          onSave={handleSaveLocalContent}
+          onConnectGoogle={() => {
+            setLinkInput(doc.urlBerkas ?? '');
+            setLinkError(null);
+            setLinkModalOpen(true);
+          }}
+          isSaving={isSaving}
+          isDirty={isDirty}
+          canWrite={canWrite}
+          lastSavedLabel={lastSavedLabel}
+        />
+      ) : tipe === 'docs' ? (
+        <LocalDocsEditor
+          value={docsContent}
+          onChange={(next) => {
+            setDocsContent(next);
+            setIsDirty(true);
+          }}
+          onSave={handleSaveLocalContent}
+          onConnectGoogle={() => {
+            setLinkInput(doc.urlBerkas ?? '');
+            setLinkError(null);
+            setLinkModalOpen(true);
+          }}
+          isSaving={isSaving}
+          isDirty={isDirty}
+          canWrite={canWrite}
+          lastSavedLabel={lastSavedLabel}
+        />
+      ) : (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Card className="max-w-md space-y-4 p-8 text-center">
+            <h2 className="text-base font-semibold text-[var(--warna-teks-utama)]">
+              {doc.judul}
+            </h2>
+            <p className="text-xs text-[var(--warna-teks-muted)]">
+              {doc.namaFile ?? 'Berkas terlampir'} · {doc.kategoriRak}
+            </p>
+            <div className="flex justify-center gap-3">
+              <Link
+                to="/admin/dokumen"
+                className={buttonVariants({ variant: 'outline', size: 'sm' })}
+              >
+                Kembali ke G-Drive
+              </Link>
+              {doc.urlBerkas && (
+                <a
+                  href={doc.urlBerkas}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={buttonVariants({ variant: 'primary', size: 'sm' })}
+                >
+                  Buka Berkas
+                </a>
+              )}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      <Modal
+        open={linkModalOpen}
+        onClose={() => setLinkModalOpen(false)}
+        title={`Tautkan Google ${isSheet ? 'Sheets' : 'Docs'}`}
+        description={`Tempelkan URL Google ${isSheet ? 'Sheets' : 'Docs'} agar ditampilkan langsung di dalam ruang kerja ini.`}
+        size="md"
+      >
+        <form onSubmit={handleSaveGoogleLink} className="space-y-4">
+          {linkError && (
+            <Alert variant="error" onDismiss={() => setLinkError(null)}>
+              {linkError}
+            </Alert>
+          )}
+          <Input
+            label={`URL Google ${isSheet ? 'Sheets' : 'Docs'}`}
+            type="url"
+            required
+            value={linkInput}
+            onChange={(e) => setLinkInput(e.target.value)}
+            placeholder={
+              isSheet
+                ? 'https://docs.google.com/spreadsheets/d/...'
+                : 'https://docs.google.com/document/d/...'
+            }
+          />
+          <p className="text-[11px] text-[var(--warna-teks-muted)]">
+            Hanya tautan resmi <code>https://docs.google.com/</code> yang diizinkan.
+          </p>
+          <div className="flex justify-end gap-3 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setLinkModalOpen(false)}
+            >
+              Batal
+            </Button>
+            <Button type="submit" variant="primary" isLoading={isSaving}>
+              Simpan Tautan
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        title="Konfirmasi Hapus Dokumen"
+        description={
+          doc
+            ? `Apakah Anda yakin ingin menghapus "${doc.judul}" dari G-Drive?`
+            : undefined
+        }
+        size="sm"
+      >
+        <div className="flex justify-end gap-3">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setDeleteOpen(false)}
+          >
+            Batal
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            isLoading={isSaving}
+            onClick={handleConfirmDelete}
+          >
+            Ya, Hapus
+          </Button>
+        </div>
+      </Modal>
+    </AdminLayout>
+  );
+}

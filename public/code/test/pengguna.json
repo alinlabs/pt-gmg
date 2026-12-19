@@ -1,0 +1,36 @@
+{
+  "deskripsi": "Seed data pengguna admin GMG. Akun super_admin utama (pt.gmg.id@gmail.com) sudah di-hash menggunakan PBKDF2-SHA256 tanpa kata sandi teks biasa.",
+  "diperbarui_pada": "2026-12-19T06:00:00.000Z",
+  "pengguna": [
+    {
+      "id": "usr-gmg-direktur",
+      "email": "pt.gmg.id@gmail.com",
+      "nama_lengkap": "Harry Manaek Gultom",
+      "kata_sandi_hash": "pbkdf2_sha256$100000$bd0b3e358ee774f67ce570c48e265a3e$b64c1db99c3eb464f4df6888a4354126923f74f578d8146b18770cea8088ec32",
+      "peran": "super_admin",
+      "aktif": 1,
+      "dibuat_pada": "2026-12-01T08:00:00.000Z",
+      "diperbarui_pada": "2026-12-19T06:00:00.000Z"
+    },
+    {
+      "id": "usr-gmg-admin-keuangan",
+      "email": "finance@pt-gmg.com",
+      "nama_lengkap": "Tim Keuangan & Administrasi",
+      "kata_sandi_hash": "$NONAKTIF_ATUR_VIA_API_BOOTSTRAP$",
+      "peran": "admin",
+      "aktif": 1,
+      "dibuat_pada": "2026-12-02T08:00:00.000Z",
+      "diperbarui_pada": "2026-12-19T06:00:00.000Z"
+    },
+    {
+      "id": "usr-gmg-sales",
+      "email": "sales@pt-gmg.com",
+      "nama_lengkap": "Tim Sales & Kemitraan B2B",
+      "kata_sandi_hash": "$NONAKTIF_ATUR_VIA_API_BOOTSTRAP$",
+      "peran": "editor",
+      "aktif": 1,
+      "dibuat_pada": "2026-12-03T08:00:00.000Z",
+      "diperbarui_pada": "2026-12-19T06:00:00.000Z"
+    }
+  ]
+}
