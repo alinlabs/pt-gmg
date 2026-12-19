@@ -1,0 +1,313 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { Eye } from 'lucide-react';
+import type { Route } from './+types/route';
+import {
+  AdminLayout,
+  Alert,
+  BrandLazyLoader,
+  Button,
+  buttonVariants,
+  Card,
+  CurrencyInput,
+  DateInput,
+  Input,
+  Select,
+} from '@/components';
+import {
+  adminNoIndexHeaders,
+  adminNoIndexMeta,
+  requireAdminLoader,
+} from '@/lib/keamanan/admin-route-guard';
+import { getFinanceSnapshotForAdmin } from '@/services/blueprint-portal-store';
+import {
+  computeRencanaRealisasiMap,
+  createSimpleFinanceEntry,
+  FINANCE_CATEGORY_OPTIONS,
+  getDefaultFinanceCategory,
+  loadOrSeedFinanceEntries,
+  saveLocalFinanceEntry,
+} from '@/services/local-portal-db';
+import type { LeanFinanceEntry } from '@/types/blueprint';
+import {
+  BuktiTransaksiUpload,
+  RealisasiRencanaSelect,
+} from '../components/pengeluaran-extras';
+
+export function meta() {
+  return adminNoIndexMeta('Ubah Transaksi Keuangan');
+}
+
+export function headers() {
+  return adminNoIndexHeaders();
+}
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const session = requireAdminLoader(request, 'finance:write');
+  const snap = getFinanceSnapshotForAdmin(session);
+  return {
+    user: session.user,
+    entries: snap.ok ? snap.entries : [],
+  };
+}
+
+export default function AdminKeuanganUbahPage({
+  loaderData,
+}: Route.ComponentProps) {
+  const { user, entries: initialSeed } = loaderData;
+  const { id } = useParams();
+  const navigate = useNavigate();
+
+  const [loading, setLoading] = useState(true);
+  const [entries, setEntries] = useState<LeanFinanceEntry[]>(initialSeed);
+  const [target, setTarget] = useState<LeanFinanceEntry | null>(null);
+  const [tanggal, setTanggal] = useState('');
+  const [jenis, setJenis] = useState<'rencana' | 'pengeluaran' | 'pemasukan'>(
+    'pengeluaran',
+  );
+  const [kategoriPos, setKategoriPos] = useState<LeanFinanceEntry['kategoriPos']>(
+    () => getDefaultFinanceCategory('pengeluaran'),
+  );
+  const [deskripsi, setDeskripsi] = useState('');
+  const [nominalRp, setNominalRp] = useState('');
+  const [rencanaId, setRencanaId] = useState('');
+  const [buktiUrl, setBuktiUrl] = useState('');
+  const [buktiFileName, setBuktiFileName] = useState('');
+  const [buktiFileId, setBuktiFileId] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadOrSeedFinanceEntries(initialSeed).then((loaded) => {
+      if (!active) return;
+      setEntries(loaded);
+      const found = loaded.find((item) => item.id === id) ?? null;
+      setTarget(found);
+      if (found) {
+        setTanggal(found.tanggal);
+        setJenis(found.jenis);
+        setKategoriPos(found.kategoriPos || getDefaultFinanceCategory(found.jenis));
+        setDeskripsi(found.deskripsi);
+        setNominalRp(String(found.nominalRp));
+        setRencanaId(found.rencanaId ?? '');
+        setBuktiUrl(found.buktiUrl ?? '');
+        setBuktiFileName(found.buktiFileName ?? '');
+        setBuktiFileId(found.buktiFileId ?? '');
+      }
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [initialSeed, id]);
+
+  const rencanaOptions = useMemo(() => {
+    // Exclude current entry's own deduction when displaying remaining balance while editing
+    const withoutCurrent = target
+      ? entries.filter((item) => item.id !== target.id)
+      : entries;
+    const map = computeRencanaRealisasiMap(withoutCurrent);
+    return withoutCurrent
+      .filter((item) => item.jenis === 'rencana')
+      .map((item) => ({
+        id: item.id,
+        deskripsi: item.deskripsi,
+        anggaranAwalRp: map[item.id]?.anggaranAwalRp ?? item.nominalRp,
+        sisaRp: map[item.id]?.sisaRp ?? item.nominalRp,
+      }));
+  }, [entries, target]);
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!target || isSaving) return;
+
+    const updated = createSimpleFinanceEntry({
+      id: target.id,
+      jenis,
+      kategoriPos,
+      deskripsi,
+      nominalRp: Number(nominalRp || 0),
+      recordedByNama: target.recordedByNama || user.nama,
+      tanggal: tanggal || target.tanggal,
+      createdAtIso: target.createdAtIso,
+      rencanaId: jenis === 'pengeluaran' ? rencanaId : '',
+      buktiUrl: jenis !== 'rencana' ? buktiUrl : '',
+      buktiFileName: jenis !== 'rencana' ? buktiFileName : '',
+      buktiFileId: jenis !== 'rencana' ? buktiFileId : '',
+    });
+
+    if (!updated.ok) {
+      setErrorMsg(updated.message);
+      return;
+    }
+
+    setIsSaving(true);
+    setErrorMsg(null);
+    await saveLocalFinanceEntry(updated.entry);
+    navigate('/admin/keuangan', {
+      state: {
+        feedback: {
+          ok: true,
+          message: `Transaksi "${updated.entry.deskripsi}" diperbarui.`,
+        },
+      },
+    });
+  }
+
+  const formId = 'form-keuangan-ubah';
+
+  return (
+    <AdminLayout
+      user={user}
+      backHref="/admin/keuangan"
+      backLabel="Kembali ke Keuangan Umum"
+      title="Ubah Catatan Keuangan"
+      subtitle="Perbarui tanggal, jenis, kategori, keterangan, nominal, tautan rencana, atau bukti transaksi"
+      fullWidth
+      actions={
+        !loading && target ? (
+          <Link
+            to={`/admin/keuangan/${target.id}`}
+            className={buttonVariants({ variant: 'outline', size: 'sm' })}
+          >
+            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Lihat Detail</span>
+          </Link>
+        ) : undefined
+      }
+      bottomBar={
+        !loading && target ? (
+          <Button
+            type="submit"
+            form={formId}
+            variant="primary"
+            size="sm"
+            isLoading={isSaving}
+            className="w-full justify-center"
+          >
+            Simpan Perubahan
+          </Button>
+        ) : undefined
+      }
+    >
+      <div className="w-full space-y-4">
+        {errorMsg && (
+          <Alert variant="error" onDismiss={() => setErrorMsg(null)}>
+            {errorMsg}
+          </Alert>
+        )}
+
+        {loading ? (
+          <div className="flex min-h-[240px] flex-1 items-center justify-center">
+            <BrandLazyLoader mode="block" size="md" label="Memuat data catatan keuangan..." />
+          </div>
+        ) : !target ? (
+          <Card className="space-y-4 p-8 text-center">
+            <p className="text-sm text-[var(--warna-teks-sekunder)]">
+              Data catatan keuangan tidak ditemukan atau sudah dihapus.
+            </p>
+            <div>
+              <Link
+                to="/admin/keuangan"
+                className={buttonVariants({ variant: 'outline' })}
+              >
+                Kembali ke Keuangan Umum
+              </Link>
+            </div>
+          </Card>
+        ) : (
+          <Card className="p-6">
+            <form id={formId} onSubmit={handleSubmit} className="space-y-5">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <DateInput
+                  label="Tanggal"
+                  name="tanggal"
+                  required
+                  value={tanggal}
+                  onValueChange={setTanggal}
+                />
+                <Select
+                  label="Jenis"
+                  name="jenis"
+                  value={jenis}
+                  onChange={(e) => {
+                    const nextJenis = e.target.value as
+                      | 'rencana'
+                      | 'pengeluaran'
+                      | 'pemasukan';
+                    setJenis(nextJenis);
+                    if (nextJenis !== 'pengeluaran') {
+                      setRencanaId('');
+                    }
+                    if (nextJenis === 'rencana') {
+                      setBuktiUrl('');
+                      setBuktiFileName('');
+                      setBuktiFileId('');
+                    }
+                  }}
+                  options={[
+                    { value: 'rencana', label: 'Rencana' },
+                    { value: 'pengeluaran', label: 'Pengeluaran' },
+                    { value: 'pemasukan', label: 'Pemasukan' },
+                  ]}
+                />
+                <Select
+                  label="Kategori"
+                  name="kategoriPos"
+                  value={kategoriPos}
+                  onChange={(e) =>
+                    setKategoriPos(
+                      e.target.value as LeanFinanceEntry['kategoriPos'],
+                    )
+                  }
+                  options={FINANCE_CATEGORY_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                  }))}
+                />
+              </div>
+
+              {jenis === 'pengeluaran' && (
+                <RealisasiRencanaSelect
+                  rencanaOptions={rencanaOptions}
+                  rencanaId={rencanaId}
+                  onRencanaIdChange={setRencanaId}
+                />
+              )}
+
+              <Input
+                label="Keterangan"
+                name="deskripsi"
+                required
+                value={deskripsi}
+                onChange={(e) => setDeskripsi(e.target.value)}
+              />
+
+              <CurrencyInput
+                label="Nominal (Rp)"
+                name="nominalRp"
+                min={1}
+                required
+                value={nominalRp}
+                onValueChange={(raw) => setNominalRp(raw)}
+              />
+
+              {(jenis === 'pengeluaran' || jenis === 'pemasukan') && (
+                <BuktiTransaksiUpload
+                  buktiUrl={buktiUrl}
+                  buktiFileName={buktiFileName}
+                  onBuktiChange={(next) => {
+                    setBuktiUrl(next.url);
+                    setBuktiFileName(next.fileName);
+                    setBuktiFileId(next.fileId);
+                  }}
+                />
+              )}
+            </form>
+          </Card>
+        )}
+      </div>
+    </AdminLayout>
+  );
+}

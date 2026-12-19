@@ -1,0 +1,3139 @@
+/**
+ * ============================================================================
+ * Cloudflare Worker REST API — Portal Admin PT Galaksi Mitra Gemilang (GMG)
+ * ============================================================================
+ *
+ * Endpoint Worker : https://web.pt-gmg-id.workers.dev
+ * Binding Database: D1 -> database-gmg (ID: d8b2e011-e16e-4c31-a43f-0dfabb3c9598)
+ *
+ * Binding & Environment Secrets (atur melalui `wrangler.toml` / Dashboard Secrets):
+ * - D1 (D1 Database binding)           : database-gmg dengan schema.sql Bahasa Indonesia
+ * - SESSION-SECRET                     : Secret acak panjang untuk tanda tangan HMAC sesi
+ * - ADMIN_BOOTSTRAP_TOKEN              : Token sekali pakai untuk aktivasi super_admin pertama
+ * - ALLOWED-ORIGINS                    : Daftar origin dipisah koma, mis. https://admin.pt-gmg.com
+ * - IMAGEKIT-PRIVATE-KEY               : Private key ImageKit.io (server-only)
+ * - IMAGEKIT-PUBLIC-KEY                : Public key ImageKit.io (non-secret)
+ * - IMAGEKIT-URL-ENDPOINT              : Endpoint ImageKit.io, mis. https://ik.imagekit.io/gmg
+ * - IMAGEKIT-UPLOAD-FOLDER             : Default /gmg-portal (subfolder /keuangan & /catatan otomatis)
+ * - GOOGLE-APPS-SCRIPT-URL             : URL Web App Apps Script (https://script.google.com/macros/s/.../exec)
+ * - EMAIL_PROVIDER_API_KEY             : API key layanan email kontak (opsional)
+ *
+ * Seluruh endpoint, parameter kueri, respons JSON, dan nama tabel/kolom SQL
+ * menggunakan Bahasa Indonesia (snake_case).
+ */
+
+const NAMA_COOKIE_SESI = 'gmg_sesi_admin';
+const DURASI_SESI_JAM = 12;
+const ITERASI_PBKDF2 = 100000;
+const BATAS_UNGGAH_GAMBAR_BYTE = 5 * 1024 * 1024;
+const BATAS_UNGGAH_GDRIVE_BYTE = 10 * 1024 * 1024;
+const HASH_NONAKTIF_SEED = '$NONAKTIF_ATUR_VIA_API_BOOTSTRAP$';
+
+const MIME_GAMBAR_DIIZINKAN = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+const REGEX_ID_BERKAS_IMAGEKIT = /^[a-zA-Z0-9_-]{6,120}$/;
+const REGEX_ID_BERKAS_GOOGLE = /^[a-zA-Z0-9_-]{10,120}$/;
+const REGEX_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const PERAN_VALID = new Set(['viewer', 'editor', 'admin', 'super_admin']);
+
+const HAK_AKSES = {
+  viewer: new Set([
+    'baca:pencapaian',
+    'baca:keuangan',
+    'baca:rencana_anggaran',
+    'baca:catatan',
+    'baca:dokumen_gdrive',
+    'baca:legalitas',
+    'baca:klien',
+    'baca:layanan_pelanggan',
+    'baca:mitra',
+  ]),
+  editor: new Set([
+    'baca:pencapaian',
+    'tulis:pencapaian',
+    'baca:keuangan',
+    'baca:rencana_anggaran',
+    'baca:catatan',
+    'tulis:catatan',
+    'baca:dokumen_gdrive',
+    'tulis:dokumen_gdrive',
+    'baca:legalitas',
+    'baca:klien',
+    'tulis:klien',
+    'baca:layanan_pelanggan',
+    'tulis:layanan_pelanggan',
+    'baca:mitra',
+    'tulis:mitra',
+  ]),
+  admin: new Set([
+    'baca:log_audit',
+    'baca:pencapaian',
+    'tulis:pencapaian',
+    'baca:keuangan',
+    'tulis:keuangan',
+    'baca:rencana_anggaran',
+    'tulis:rencana_anggaran',
+    'baca:catatan',
+    'tulis:catatan',
+    'baca:dokumen_gdrive',
+    'tulis:dokumen_gdrive',
+    'baca:legalitas',
+    'tulis:legalitas',
+    'baca:klien',
+    'tulis:klien',
+    'baca:layanan_pelanggan',
+    'tulis:layanan_pelanggan',
+    'baca:mitra',
+    'tulis:mitra',
+  ]),
+  super_admin: new Set(['*']),
+};
+
+function memilikiIzin(peran, izin) {
+  const daftar = HAK_AKSES[peran];
+  if (!daftar) return false;
+  return daftar.has('*') || daftar.has(izin);
+}
+
+// ----------------------------------------------------------------------------
+// Utilitas Header, CORS & Respons JSON
+// ----------------------------------------------------------------------------
+
+function parseOriginDiizinkan(env) {
+  const mentah = String(env['ALLOWED-ORIGINS'] || '').trim();
+  if (!mentah) return [];
+  return mentah
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+}
+
+function bangunHeaderCors(request, env) {
+  const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
+  const diizinkan = parseOriginDiizinkan(env);
+  if (!origin) return {};
+  if (diizinkan.includes(origin.toLowerCase())) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Credentials': 'true',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers':
+        'Content-Type, Authorization, X-GMG-Admin-Token, X-Bootstrap-Token, If-None-Match, X-GMG-Sync-Version',
+      'Access-Control-Expose-Headers':
+        'ETag, X-GMG-Sync-Version, X-GMG-Delta-Count, X-GMG-Cache-State',
+      Vary: 'Origin',
+    };
+  }
+  return {};
+}
+
+// ----------------------------------------------------------------------------
+// Mesin Sinkronisasi Optimal D1 (Versi Ringan, ETag/304, Delta & Batch)
+// ----------------------------------------------------------------------------
+// Menggunakan metadata dalam memori isolate + fallback COUNT/MAX pada tabel
+// eksisting tanpa mengubah skema SQL (tetap 1:1 dengan schema.sql & seed).
+
+const MODUL_SINKRON_TABEL = {
+  pencapaian: { tabel: 'pencapaian', kolomWaktu: 'diperbarui_pada' },
+  keuangan: { tabel: 'keuangan', kolomWaktu: 'diperbarui_pada' },
+  rencana_anggaran: { tabel: 'rencana_anggaran', kolomWaktu: 'diperbarui_pada' },
+  catatan: { tabel: 'catatan', kolomWaktu: 'diperbarui_pada' },
+  dokumen_gdrive: { tabel: 'dokumen_gdrive', kolomWaktu: 'diperbarui_pada' },
+  legalitas: { tabel: 'daftar_periksa_legalitas', kolomWaktu: 'diperbarui_pada' },
+  klien: { tabel: 'klien', kolomWaktu: 'diperbarui_pada' },
+  layanan_pelanggan: { tabel: 'pelanggan_solusi', kolomWaktu: 'diperbarui_pada' },
+  mitra: { tabel: 'mitra', kolomWaktu: 'diperbarui_pada' },
+};
+
+const DAFTAR_MODUL_SINKRON = Object.keys(MODUL_SINKRON_TABEL);
+const petaVersiModul = new Map();
+const TTL_CACHE_VERSI_MS = 10000;
+
+function bersihkanParameterSejak(mentah) {
+  const teks = String(mentah || '').trim();
+  if (!teks) return '';
+  const ts = Date.parse(teks);
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toISOString();
+}
+
+function cocokEtag(request, etag) {
+  if (!etag) return false;
+  const header = String(request.headers.get('If-None-Match') || '').trim();
+  if (!header) return false;
+  if (header === '*') return true;
+  const bagian = header.split(',').map((s) => s.trim());
+  const normal = etag.replace(/^W\//, '');
+  return bagian.some((b) => b === etag || b.replace(/^W\//, '') === normal);
+}
+
+function bangunEtagDariInfo(modul, info) {
+  const raw = `${modul}:${info.jumlah}:${info.versi}:${info.diperbarui_terakhir || ''}`;
+  return `W/"gmg-${encodeURIComponent(raw)}"`;
+}
+
+function catatPerubahanModul(modul, waktuIso = sekarangIso()) {
+  if (!MODUL_SINKRON_TABEL[modul]) return 1;
+  const lama = petaVersiModul.get(modul);
+  const versiBaru = (lama?.versi || 0) + 1;
+  const jumlah = lama ? Math.max(0, lama.jumlah) : -1;
+  petaVersiModul.set(modul, {
+    versi: versiBaru,
+    jumlah,
+    diperbarui_terakhir: waktuIso,
+    dicek_pada_ms: 0, // Paksa COUNT segar saat GET versi berikutnya jika jumlah belum pasti
+  });
+  return versiBaru;
+}
+
+async function ambilInfoVersiModul(env, modul, paksaSegar = false) {
+  const meta = MODUL_SINKRON_TABEL[modul];
+  if (!meta) return null;
+  const sekarang = Date.now();
+  const cached = petaVersiModul.get(modul);
+  if (
+    !paksaSegar &&
+    cached &&
+    cached.jumlah >= 0 &&
+    cached.dicek_pada_ms > 0 &&
+    sekarang - cached.dicek_pada_ms < TTL_CACHE_VERSI_MS
+  ) {
+    return {
+      modul,
+      versi: cached.versi,
+      jumlah: cached.jumlah,
+      diperbarui_terakhir: cached.diperbarui_terakhir,
+      etag: bangunEtagDariInfo(modul, cached),
+      dari_cache: true,
+    };
+  }
+
+  const row = await env.D1.prepare(
+    `SELECT COUNT(*) AS jumlah, MAX("${meta.kolomWaktu}") AS terakhir FROM "${meta.tabel}"`,
+  ).first();
+  const jumlah = Number(row?.jumlah ?? 0);
+  const terakhir = row?.terakhir ? String(row.terakhir) : '';
+  const versi = cached
+    ? cached.jumlah !== jumlah || cached.diperbarui_terakhir !== terakhir
+      ? Math.max(cached.versi + 1, 1)
+      : Math.max(cached.versi, 1)
+    : 1;
+  const next = {
+    versi,
+    jumlah,
+    diperbarui_terakhir: terakhir,
+    dicek_pada_ms: sekarang,
+  };
+  petaVersiModul.set(modul, next);
+  return {
+    modul,
+    versi: next.versi,
+    jumlah: next.jumlah,
+    diperbarui_terakhir: next.diperbarui_terakhir,
+    etag: bangunEtagDariInfo(modul, next),
+    dari_cache: false,
+  };
+}
+
+function responsNotModified(request, env, etag, headerTambahan = {}) {
+  return new Response(null, {
+    status: 304,
+    headers: {
+      ETag: etag,
+      'Cache-Control': 'no-store, private',
+      'X-GMG-Cache-State': 'not-modified',
+      ...bangunHeaderCors(request, env),
+      ...headerTambahan,
+    },
+  });
+}
+
+async function responsKoleksiOptimal(
+  request,
+  env,
+  modul,
+  daftarData,
+  sejakIso = '',
+  infoVersiSudahAda = null,
+) {
+  const info = infoVersiSudahAda || (await ambilInfoVersiModul(env, modul));
+  const etag = sejakIso
+    ? `W/"gmg-${modul}:delta:${encodeURIComponent(sejakIso)}:${daftarData.length}:${info?.versi || 1}"`
+    : info?.etag || `W/"gmg-${modul}:${daftarData.length}:1"`;
+  if (!sejakIso && cocokEtag(request, etag)) {
+    return responsNotModified(request, env, etag, {
+      'X-GMG-Sync-Version': String(info?.versi || 1),
+    });
+  }
+  return responsJson(
+    200,
+    {
+      ok: true,
+      data: daftarData,
+      delta: Boolean(sejakIso),
+      sejak: sejakIso || null,
+      versi_modul: info?.versi || 1,
+      diperbarui_terakhir: info?.diperbarui_terakhir || null,
+      jumlah_total: info?.jumlah ?? daftarData.length,
+    },
+    request,
+    env,
+    {
+      ETag: etag,
+      'X-GMG-Sync-Version': String(info?.versi || 1),
+      'X-GMG-Delta-Count': String(daftarData.length),
+      'X-GMG-Cache-State': sejakIso ? 'delta' : 'fresh',
+    },
+  );
+}
+
+function responsMutasiOptimal(status, modul, id, request, env, waktu = sekarangIso(), extra = {}) {
+  const versi = catatPerubahanModul(modul, waktu);
+  return responsJson(
+    status,
+    { ok: true, id, versi_modul: versi, diperbarui_pada: waktu, ...extra },
+    request,
+    env,
+    { 'X-GMG-Sync-Version': String(versi) },
+  );
+}
+
+async function bangunStatementBatchItem(env, pelaku, op, waktu) {
+  const modul = bersihkanTeks(op?.modul, 40);
+  const aksi = op?.aksi === 'hapus' ? 'hapus' : op?.aksi === 'upsert' ? 'upsert' : '';
+  const id = bersihkanTeks(op?.id, 100);
+  const d = op?.data && typeof op.data === 'object' ? op.data : {};
+  if (!modul || !aksi || !id || !MODUL_SINKRON_TABEL[modul]) {
+    return { ok: false, modul, id, alasan: 'Operasi atau modul tidak valid.' };
+  }
+
+  const izinTulis = `tulis:${modul}`;
+  if (!memilikiIzin(pelaku.peran, izinTulis)) {
+    return { ok: false, modul, id, status: 403, alasan: 'Tidak memiliki izin tulis.' };
+  }
+
+  if (aksi === 'hapus') {
+    const namaTabel = MODUL_SINKRON_TABEL[modul].tabel;
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(`DELETE FROM "${namaTabel}" WHERE id = ?`).bind(id),
+    };
+  }
+
+  // Upsert per modul dengan skema Bahasa Indonesia eksisting
+  if (modul === 'pencapaian') {
+    const judul = bersihkanTeks(d.judul, 200);
+    if (!judul) return { ok: false, modul, id, alasan: 'judul wajib diisi.' };
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(
+        `INSERT INTO pencapaian (id, fase, judul, deskripsi, penanggung_jawab, target_waktu, status, progres_persen, bukti_pencapaian, kustom, pernah_diperbarui, diperbarui_oleh_nama, dibuat_pada, diperbarui_pada)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           fase = excluded.fase,
+           judul = excluded.judul,
+           deskripsi = excluded.deskripsi,
+           penanggung_jawab = excluded.penanggung_jawab,
+           target_waktu = excluded.target_waktu,
+           status = excluded.status,
+           progres_persen = excluded.progres_persen,
+           bukti_pencapaian = excluded.bukti_pencapaian,
+           pernah_diperbarui = 1,
+           diperbarui_oleh_nama = excluded.diperbarui_oleh_nama,
+           diperbarui_pada = excluded.diperbarui_pada`,
+      ).bind(
+        id,
+        bersihkanTeks(d.fase || 'Target Internal', 80),
+        judul,
+        bersihkanTeks(d.deskripsi, 2000),
+        bersihkanTeks(d.penanggung_jawab || pelaku.nama_lengkap, 120),
+        bersihkanTeks(d.target_waktu || waktu.slice(0, 10), 40),
+        bersihkanTeks(d.status || 'belum', 20),
+        Math.min(100, validasiAngkaBulat(d.progres_persen || 0, 0) || 0),
+        bersihkanTeks(d.bukti_pencapaian, 500),
+        pelaku.nama_lengkap,
+        bersihkanTeks(d.dibuat_pada || waktu, 40),
+        waktu,
+      ),
+    };
+  }
+
+  if (modul === 'keuangan') {
+    const deskripsi = bersihkanTeks(d.deskripsi, 400);
+    const nominal = validasiAngkaBulat(d.nominal_rp, 1);
+    if (!deskripsi || !nominal) {
+      return { ok: false, modul, id, alasan: 'deskripsi dan nominal_rp (> 0) wajib.' };
+    }
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(
+        `INSERT INTO keuangan (id, tanggal, jenis, kategori_pos, divisi, deskripsi, nominal_rp, referensi_dokumen, id_rencana, url_bukti_imagekit, nama_berkas_bukti, id_berkas_imagekit, dicatat_oleh_nama, dibuat_pada, diperbarui_pada)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           tanggal = excluded.tanggal,
+           jenis = excluded.jenis,
+           kategori_pos = excluded.kategori_pos,
+           divisi = excluded.divisi,
+           deskripsi = excluded.deskripsi,
+           nominal_rp = excluded.nominal_rp,
+           referensi_dokumen = excluded.referensi_dokumen,
+           id_rencana = excluded.id_rencana,
+           url_bukti_imagekit = excluded.url_bukti_imagekit,
+           nama_berkas_bukti = excluded.nama_berkas_bukti,
+           id_berkas_imagekit = excluded.id_berkas_imagekit,
+           diperbarui_pada = excluded.diperbarui_pada`,
+      ).bind(
+        id,
+        bersihkanTeks(d.tanggal || waktu.slice(0, 10), 20),
+        bersihkanTeks(d.jenis || 'pengeluaran', 20),
+        bersihkanTeks(d.kategori_pos || 'Biaya Kantor & Digital', 80),
+        bersihkanTeks(d.divisi || 'korporat', 30),
+        deskripsi,
+        nominal,
+        bersihkanTeks(d.referensi_dokumen, 120),
+        d.id_rencana ? bersihkanTeks(d.id_rencana, 80) : null,
+        validasiUrlHttps(d.url_bukti_imagekit),
+        d.nama_berkas_bukti ? bersihkanTeks(d.nama_berkas_bukti, 140) : null,
+        d.id_berkas_imagekit ? bersihkanTeks(d.id_berkas_imagekit, 120) : null,
+        pelaku.nama_lengkap,
+        bersihkanTeks(d.dibuat_pada || waktu, 40),
+        waktu,
+      ),
+    };
+  }
+
+  if (modul === 'rencana_anggaran') {
+    const pos = bersihkanTeks(d.pos_anggaran, 160);
+    if (!pos) return { ok: false, modul, id, alasan: 'pos_anggaran wajib.' };
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(
+        `INSERT INTO rencana_anggaran (id, pos_anggaran, tipe, keterangan, anggaran_rp, bulan_1_rp, bulan_2_rp, bulan_3_rp, kustom, dibuat_pada, diperbarui_pada)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           pos_anggaran = excluded.pos_anggaran,
+           tipe = excluded.tipe,
+           keterangan = excluded.keterangan,
+           anggaran_rp = excluded.anggaran_rp,
+           bulan_1_rp = excluded.bulan_1_rp,
+           bulan_2_rp = excluded.bulan_2_rp,
+           bulan_3_rp = excluded.bulan_3_rp,
+           diperbarui_pada = excluded.diperbarui_pada`,
+      ).bind(
+        id,
+        pos,
+        bersihkanTeks(d.tipe || 'biaya', 20),
+        bersihkanTeks(d.keterangan, 500),
+        validasiAngkaBulat(d.anggaran_rp || 0, 0) || 0,
+        validasiAngkaBulat(d.bulan_1_rp || 0, 0) || 0,
+        validasiAngkaBulat(d.bulan_2_rp || 0, 0) || 0,
+        validasiAngkaBulat(d.bulan_3_rp || 0, 0) || 0,
+        bersihkanTeks(d.dibuat_pada || waktu, 40),
+        waktu,
+      ),
+    };
+  }
+
+  if (modul === 'catatan') {
+    const judul = bersihkanTeks(d.judul, 200);
+    const isi = String(d.isi ?? '').trim().slice(0, 20000);
+    if (!judul || !isi) {
+      return { ok: false, modul, id, alasan: 'judul dan isi wajib diisi.' };
+    }
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(
+        `INSERT INTO catatan (id, judul, kategori, isi, disematkan, status, id_penulis, nama_penulis, dibuat_pada, diperbarui_pada)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           judul = excluded.judul,
+           kategori = excluded.kategori,
+           isi = excluded.isi,
+           disematkan = excluded.disematkan,
+           status = excluded.status,
+           diperbarui_pada = excluded.diperbarui_pada`,
+      ).bind(
+        id,
+        judul,
+        bersihkanTeks(d.kategori || 'Umum', 80),
+        isi,
+        d.disematkan ? 1 : 0,
+        bersihkanTeks(d.status || 'terbuka', 20),
+        pelaku.id,
+        pelaku.nama_lengkap,
+        bersihkanTeks(d.dibuat_pada || waktu, 40),
+        waktu,
+      ),
+    };
+  }
+
+  if (modul === 'legalitas') {
+    return {
+      ok: true,
+      modul,
+      aksi,
+      id,
+      stmt: env.D1.prepare(
+        `UPDATE daftar_periksa_legalitas
+            SET kondisi_saat_ini = COALESCE(?, kondisi_saat_ini),
+                status = COALESCE(?, status),
+                catatan = COALESCE(?, catatan),
+                diperbarui_oleh_email = ?,
+                diperbarui_pada = ?
+          WHERE id = ?`,
+      ).bind(
+        d.kondisi_saat_ini !== undefined ? bersihkanTeks(d.kondisi_saat_ini, 500) : null,
+        d.status !== undefined ? bersihkanTeks(d.status, 20) : null,
+        d.catatan !== undefined ? bersihkanTeks(d.catatan, 1000) : null,
+        pelaku.email,
+        waktu,
+        id,
+      ),
+    };
+  }
+
+  return {
+    ok: false,
+    modul,
+    id,
+    alasan: `Upsert batch belum didukung untuk modul "${modul}". Gunakan endpoint modul langsung.`,
+  };
+}
+
+function responsJson(status, isi, request, env, headerTambahan = {}) {
+  return new Response(JSON.stringify(isi), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, private',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Robots-Tag': 'noindex, nofollow',
+      ...bangunHeaderCors(request, env),
+      ...headerTambahan,
+    },
+  });
+}
+
+function sekarangIso() {
+  return new Date().toISOString();
+}
+
+function buatId(awalan) {
+  return `${awalan}_${crypto.randomUUID()}`;
+}
+
+function bersihkanTeks(nilai, maks = 250) {
+  return String(nilai ?? '').trim().slice(0, maks);
+}
+
+function validasiAngkaBulat(nilai, minimal = 0) {
+  const n = Number(nilai);
+  if (!Number.isFinite(n)) return null;
+  const bulat = Math.round(n);
+  if (bulat < minimal) return null;
+  return bulat;
+}
+
+function validasiUrlHttps(mentah, hostDiizinkan = null) {
+  const teks = String(mentah ?? '').trim();
+  if (!teks) return null;
+  try {
+    const parsed = new URL(teks);
+    if (parsed.protocol !== 'https:') return null;
+    if (hostDiizinkan) {
+      const host = parsed.hostname.toLowerCase();
+      if (!hostDiizinkan.includes(host)) return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function validasiUrlAppsScript(mentah) {
+  const teks = String(mentah ?? '').trim();
+  if (!teks) return null;
+  try {
+    const parsed = new URL(teks);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname.toLowerCase() !== 'script.google.com') return null;
+    if (!/^\/macros\/s\/[a-zA-Z0-9_-]+\/exec$/.test(parsed.pathname)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function bacaJsonAman(request) {
+  try {
+    const hasil = await request.json();
+    if (!hasil || typeof hasil !== 'object' || Array.isArray(hasil)) {
+      return null;
+    }
+    return hasil;
+  } catch {
+    return null;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kriptografi Web Crypto (PBKDF2-SHA256, SHA-256, HMAC, Timing-Safe Compare)
+// ----------------------------------------------------------------------------
+
+function bytesKeHex(bytes) {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hexKeBytes(hex) {
+  if (!hex || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    return null;
+  }
+  const hasil = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < hasil.length; i++) {
+    hasil[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return hasil;
+}
+
+function bandingKonstan(a, b) {
+  const teksA = String(a || '');
+  const teksB = String(b || '');
+  if (!teksA || !teksB || teksA.length !== teksB.length) return false;
+  let beda = 0;
+  for (let i = 0; i < teksA.length; i++) {
+    beda |= teksA.charCodeAt(i) ^ teksB.charCodeAt(i);
+  }
+  return beda === 0;
+}
+
+async function sha256Hex(teks) {
+  const enc = new TextEncoder().encode(String(teks));
+  const digest = await crypto.subtle.digest('SHA-256', enc);
+  return bytesKeHex(new Uint8Array(digest));
+}
+
+async function hashKataSandi(kataSandi) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(kataSandi),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: ITERASI_PBKDF2,
+      hash: 'SHA-256',
+    },
+    key,
+    256,
+  );
+  return `pbkdf2_sha256$${ITERASI_PBKDF2}$${bytesKeHex(salt)}$${bytesKeHex(new Uint8Array(bits))}`;
+}
+
+async function verifikasiKataSandi(kataSandi, hashTersimpan) {
+  if (!hashTersimpan || hashTersimpan === HASH_NONAKTIF_SEED) return false;
+  const bagian = String(hashTersimpan).split('$');
+  if (bagian.length !== 4 || bagian[0] !== 'pbkdf2_sha256') return false;
+  const iterasi = Number(bagian[1]);
+  const salt = hexKeBytes(bagian[2]);
+  const hashHexAsli = bagian[3];
+  if (!Number.isInteger(iterasi) || iterasi < 10000 || !salt || !hashHexAsli) {
+    return false;
+  }
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(kataSandi),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: iterasi,
+      hash: 'SHA-256',
+    },
+    key,
+    256,
+  );
+  return bandingKonstan(bytesKeHex(new Uint8Array(bits)), hashHexAsli);
+}
+
+async function hmacSha256Hex(pesan, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(pesan),
+  );
+  return bytesKeHex(new Uint8Array(sig));
+}
+
+function bacaTokenDariRequest(request) {
+  const auth = request.headers.get('Authorization') || '';
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const t = auth.slice(7).trim();
+    if (t) return t;
+  }
+  const custom = (request.headers.get('X-GMG-Admin-Token') || '').trim();
+  if (custom) return custom;
+
+  const cookie = request.headers.get('Cookie') || '';
+  const pasangan = cookie.split(';');
+  for (const bagian of pasangan) {
+    const idx = bagian.indexOf('=');
+    if (idx === -1) continue;
+    const nama = bagian.slice(0, idx).trim();
+    if (nama === NAMA_COOKIE_SESI) {
+      return decodeURIComponent(bagian.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function buatHeaderCookieSesi(token, hapus = false) {
+  if (hapus) {
+    return `${NAMA_COOKIE_SESI}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+  }
+  const maxAge = DURASI_SESI_JAM * 3600;
+  return `${NAMA_COOKIE_SESI}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+async function buatSesiPengguna(env, pengguna, request) {
+  const tokenAcak = bytesKeHex(crypto.getRandomValues(new Uint8Array(32)));
+  const idSesi = buatId('sesi');
+  const waktuBuat = sekarangIso();
+  const waktuKedaluwarsa = new Date(
+    Date.now() + DURASI_SESI_JAM * 3600 * 1000,
+  ).toISOString();
+  const sessionSecret = String(env['SESSION-SECRET'] || '').trim();
+  const tandaTangan = sessionSecret
+    ? await hmacSha256Hex(`${idSesi}.${tokenAcak}`, sessionSecret)
+    : await sha256Hex(`${idSesi}.${tokenAcak}`);
+  const tokenLengkap = `${idSesi}.${tokenAcak}.${tandaTangan.slice(0, 32)}`;
+  const tokenHash = await sha256Hex(tokenLengkap);
+  const petunjukIp = (
+    request.headers.get('CF-Connecting-IP') ||
+    request.headers.get('X-Forwarded-For') ||
+    ''
+  )
+    .split(',')[0]
+    .trim()
+    .slice(0, 64);
+
+  await env.D1.prepare(
+    `INSERT INTO sesi_pengguna (id, id_pengguna, token_hash, kedaluwarsa_pada, dicabut_pada, petunjuk_ip, dibuat_pada)
+     VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+  )
+    .bind(
+      idSesi,
+      pengguna.id,
+      tokenHash,
+      waktuKedaluwarsa,
+      petunjukIp || null,
+      waktuBuat,
+    )
+    .run();
+
+  return { token: tokenLengkap, kedaluwarsa_pada: waktuKedaluwarsa };
+}
+
+async function verifikasiSesi(request, env) {
+  const token = bacaTokenDariRequest(request);
+  if (!token) return null;
+
+  const bagian = token.split('.');
+  if (bagian.length !== 3) return null;
+  const [idSesi, tokenAcak, sigPotong] = bagian;
+  if (!idSesi || !tokenAcak || !sigPotong) return null;
+
+  const sessionSecret = String(env['SESSION-SECRET'] || '').trim();
+  const diharapkan = sessionSecret
+    ? await hmacSha256Hex(`${idSesi}.${tokenAcak}`, sessionSecret)
+    : await sha256Hex(`${idSesi}.${tokenAcak}`);
+  if (!bandingKonstan(sigPotong, diharapkan.slice(0, 32))) {
+    return null;
+  }
+
+  const tokenHash = await sha256Hex(token);
+  const baris = await env.D1.prepare(
+    `SELECT s.id AS id_sesi, s.kedaluwarsa_pada, s.dicabut_pada,
+            p.id, p.email, p.nama_lengkap, p.peran, p.aktif
+       FROM sesi_pengguna s
+       JOIN pengguna p ON p.id = s.id_pengguna
+      WHERE s.id = ? AND s.token_hash = ?
+      LIMIT 1`,
+  )
+    .bind(idSesi, tokenHash)
+    .first();
+
+  if (!baris || baris.dicabut_pada || Number(baris.aktif) !== 1) return null;
+  if (Date.parse(baris.kedaluwarsa_pada) <= Date.now()) return null;
+
+  return {
+    id_sesi: baris.id_sesi,
+    token_hash: tokenHash,
+    pengguna: {
+      id: baris.id,
+      email: baris.email,
+      nama_lengkap: baris.nama_lengkap,
+      peran: baris.peran,
+      aktif: Number(baris.aktif),
+    },
+  };
+}
+
+async function catatLogAudit(
+  env,
+  pelaku,
+  aksi,
+  jenisSumberDaya,
+  idSumberDaya = null,
+  detail = {},
+) {
+  try {
+    await env.D1.prepare(
+      `INSERT INTO log_audit (id, id_pelaku, email_pelaku, peran_pelaku, aksi, jenis_sumber_daya, id_sumber_daya, detail_json, dibuat_pada)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        buatId('audit'),
+        pelaku?.id || null,
+        pelaku?.email || null,
+        pelaku?.peran || null,
+        aksi,
+        jenisSumberDaya,
+        idSumberDaya || null,
+        JSON.stringify(detail || {}),
+        sekarangIso(),
+      )
+      .run();
+  } catch {
+    // Jangan gagalkan operasi utama jika penulisan log audit terkendala
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Helper ImageKit.io & Google Apps Script
+// ----------------------------------------------------------------------------
+
+function cekMagicBytesGambar(bytes, mimeType) {
+  if (!bytes || bytes.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/gif') {
+    return (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+  return false;
+}
+
+function bersihkanNamaBerkas(namaAsli, mimeType) {
+  const dasar = String(namaAsli || '')
+    .split(/[\\/]/)
+    .pop()
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 80);
+  if (dasar && dasar.length >= 3) return dasar;
+  const ekstensi =
+    mimeType === 'image/png'
+      ? 'png'
+      : mimeType === 'image/webp'
+        ? 'webp'
+        : mimeType === 'image/gif'
+          ? 'gif'
+          : 'jpg';
+  return `lampiran_${Date.now()}.${ekstensi}`;
+}
+
+async function hapusBerkasImageKit(env, idBerkas) {
+  const privateKey = String(env['IMAGEKIT-PRIVATE-KEY'] || '').trim();
+  const idBersih = String(idBerkas || '').trim();
+  if (!privateKey || !REGEX_ID_BERKAS_IMAGEKIT.test(idBersih)) {
+    return { ok: false, dilewati: true };
+  }
+  const authHeader = `Basic ${btoa(`${privateKey}:`)}`;
+  try {
+    const resp = await fetch(
+      `https://api.imagekit.io/v1/files/${encodeURIComponent(idBersih)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: authHeader },
+      },
+    );
+    return { ok: resp.ok || resp.status === 404, status: resp.status };
+  } catch {
+    return { ok: false, status: 502 };
+  }
+}
+
+async function kirimKeAppsScript(env, payload) {
+  const url = validasiUrlAppsScript(env['GOOGLE-APPS-SCRIPT-URL']);
+  const token = String(env.GOOGLE_APPS_SCRIPT_TOKEN || '').trim();
+  if (!url) {
+    return {
+      ok: false,
+      status: 503,
+      pesan: 'GOOGLE-APPS-SCRIPT-URL belum dikonfigurasi pada Worker.',
+    };
+  }
+  const bodyKirim = token ? { ...payload, token } : { ...payload };
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      redirect: 'follow',
+      body: JSON.stringify(bodyKirim),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data) {
+      return {
+        ok: false,
+        status: 502,
+        pesan: 'Respons Google Apps Script tidak dapat dibaca.',
+      };
+    }
+    return { ok: Boolean(data.ok), status: data.ok ? 200 : 400, data };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      pesan: 'Gagal terhubung ke Web App Google Apps Script.',
+    };
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Handler Autentikasi (/api/auth/*)
+// ----------------------------------------------------------------------------
+
+async function tanganiBootstrapAdmin(request, env) {
+  const tokenEnv = String(env.ADMIN_BOOTSTRAP_TOKEN || '').trim();
+  if (tokenEnv) {
+    const tokenMasuk =
+      request.headers.get('X-Bootstrap-Token') ||
+      (await bacaJsonAman(request.clone()))?.token_bootstrap ||
+      '';
+    if (!bandingKonstan(tokenMasuk, tokenEnv)) {
+      return responsJson(
+        403,
+        { ok: false, pesan: 'Token bootstrap tidak valid.' },
+        request,
+        env,
+      );
+    }
+  }
+
+  const body = await bacaJsonAman(request);
+  if (!body) {
+    return responsJson(
+      400,
+      { ok: false, pesan: 'Format JSON tidak valid.' },
+      request,
+      env,
+    );
+  }
+
+  const email = bersihkanTeks(body.email, 160).toLowerCase();
+  const namaLengkap = bersihkanTeks(body.nama_lengkap, 120);
+  const kataSandi = String(body.kata_sandi || '');
+
+  if (!REGEX_EMAIL.test(email) || namaLengkap.length < 2 || kataSandi.length < 10) {
+    return responsJson(
+      400,
+      {
+        ok: false,
+        pesan:
+          'Email valid, nama lengkap (min. 2 karakter), dan kata sandi (min. 10 karakter) wajib diisi.',
+      },
+      request,
+      env,
+    );
+  }
+
+  const aktifSudahAda = await env.D1.prepare(
+    `SELECT id FROM pengguna WHERE peran = 'super_admin' AND aktif = 1 AND kata_sandi_hash != ? LIMIT 1`,
+  )
+    .bind(HASH_NONAKTIF_SEED)
+    .first();
+
+  if (aktifSudahAda) {
+    return responsJson(
+      409,
+      {
+        ok: false,
+        pesan:
+          'Bootstrap ditolak karena akun super_admin aktif sudah dikonfigurasi.',
+      },
+      request,
+      env,
+    );
+  }
+
+  const hashBaru = await hashKataSandi(kataSandi);
+  const waktu = sekarangIso();
+  const sudahAdaEmail = await env.D1.prepare(
+    `SELECT id FROM pengguna WHERE email = ? LIMIT 1`,
+  )
+    .bind(email)
+    .first();
+
+  let idPengguna;
+  if (sudahAdaEmail) {
+    idPengguna = sudahAdaEmail.id;
+    await env.D1.prepare(
+      `UPDATE pengguna SET nama_lengkap = ?, kata_sandi_hash = ?, peran = 'super_admin', aktif = 1, diperbarui_pada = ? WHERE id = ?`,
+    )
+      .bind(namaLengkap, hashBaru, waktu, idPengguna)
+      .run();
+  } else {
+    idPengguna = buatId('usr');
+    await env.D1.prepare(
+      `INSERT INTO pengguna (id, email, nama_lengkap, kata_sandi_hash, peran, aktif, dibuat_pada, diperbarui_pada)
+       VALUES (?, ?, ?, ?, 'super_admin', 1, ?, ?)`,
+    )
+      .bind(idPengguna, email, namaLengkap, hashBaru, waktu, waktu)
+      .run();
+  }
+
+  const pengguna = {
+    id: idPengguna,
+    email,
+    nama_lengkap: namaLengkap,
+    peran: 'super_admin',
+    aktif: 1,
+  };
+  await catatLogAudit(env, pengguna, 'bootstrap_super_admin', 'pengguna', idPengguna);
+  return responsJson(
+    201,
+    { ok: true, pesan: 'Akun super_admin berhasil diaktifkan.', pengguna },
+    request,
+    env,
+  );
+}
+
+async function tanganiLogin(request, env) {
+  const body = await bacaJsonAman(request);
+  if (!body) {
+    return responsJson(
+      400,
+      { ok: false, pesan: 'Format JSON tidak valid.' },
+      request,
+      env,
+    );
+  }
+
+  const email = bersihkanTeks(body.email, 160).toLowerCase();
+  const kataSandi = String(body.kata_sandi || '');
+  if (!REGEX_EMAIL.test(email) || !kataSandi) {
+    return responsJson(
+      400,
+      { ok: false, pesan: 'Email dan kata sandi wajib diisi.' },
+      request,
+      env,
+    );
+  }
+
+  const baris = await env.D1.prepare(
+    `SELECT id, email, nama_lengkap, kata_sandi_hash, peran, aktif FROM pengguna WHERE email = ? LIMIT 1`,
+  )
+    .bind(email)
+    .first();
+
+  const cocok =
+    baris &&
+    Number(baris.aktif) === 1 &&
+    (await verifikasiKataSandi(kataSandi, baris.kata_sandi_hash));
+
+  if (!cocok) {
+    return responsJson(
+      401,
+      { ok: false, pesan: 'Email atau kata sandi tidak sesuai.' },
+      request,
+      env,
+    );
+  }
+
+  const pengguna = {
+    id: baris.id,
+    email: baris.email,
+    nama_lengkap: baris.nama_lengkap,
+    peran: baris.peran,
+    aktif: Number(baris.aktif),
+  };
+  const sesi = await buatSesiPengguna(env, pengguna, request);
+  await catatLogAudit(env, pengguna, 'login', 'sesi_pengguna', null);
+
+  return responsJson(
+    200,
+    {
+      ok: true,
+      pengguna,
+      token: sesi.token,
+      kedaluwarsa_pada: sesi.kedaluwarsa_pada,
+    },
+    request,
+    env,
+    { 'Set-Cookie': buatHeaderCookieSesi(sesi.token, false) },
+  );
+}
+
+async function tanganiLogout(request, env, sesi) {
+  if (sesi) {
+    await env.D1.prepare(
+      `UPDATE sesi_pengguna SET dicabut_pada = ? WHERE id = ?`,
+    )
+      .bind(sekarangIso(), sesi.id_sesi)
+      .run();
+    await catatLogAudit(env, sesi.pengguna, 'logout', 'sesi_pengguna', sesi.id_sesi);
+  }
+  return responsJson(
+    200,
+    { ok: true, pesan: 'Sesi berhasil diakhiri.' },
+    request,
+    env,
+    { 'Set-Cookie': buatHeaderCookieSesi('', true) },
+  );
+}
+
+// ----------------------------------------------------------------------------
+// Router Utama Cloudflare Worker
+// ----------------------------------------------------------------------------
+// Preview Status Worker (GET /) — Deteksi D1 & Daftar Tabel
+// ----------------------------------------------------------------------------
+
+function escapeHtml(nilai) {
+  return String(nilai ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function kumpulkanInfoD1(env) {
+  const hasil = {
+    binding_ada: Boolean(env && env.D1),
+    nama_binding: 'D1',
+    nama_database: 'database-gmg',
+    id_database: 'd8b2e011-e16e-4c31-a43f-0dfabb3c9598',
+    terhubung: false,
+    pesan_error: null,
+    daftar_tabel: [],
+    total_baris: 0,
+  };
+
+  if (!env || !env.D1) {
+    hasil.pesan_error =
+      'Binding database D1 (variabel D1 -> database-gmg) belum terhubung.';
+    return hasil;
+  }
+
+  try {
+    const cek = await env.D1.prepare('SELECT 1 AS aktif').first();
+    hasil.terhubung = Boolean(cek && cek.aktif === 1);
+
+    const kueriTabel = await env.D1.prepare(
+      `SELECT name FROM sqlite_master
+       WHERE type = 'table'
+         AND name NOT LIKE 'sqlite_%'
+         AND name NOT LIKE '_cf_%'
+       ORDER BY name ASC`,
+    ).all();
+
+    const barisTabel = kueriTabel?.results || [];
+    for (const item of barisTabel) {
+      const nama = String(item?.name || '');
+      if (!/^[a-zA-Z0-9_]+$/.test(nama)) continue;
+      let jumlah = 0;
+      try {
+        const hitung = await env.D1.prepare(
+          `SELECT COUNT(*) AS jumlah FROM "${nama}"`,
+        ).first();
+        jumlah = Number(hitung?.jumlah ?? 0);
+      } catch {
+        jumlah = -1;
+      }
+      hasil.daftar_tabel.push({ nama, jumlah });
+      if (jumlah > 0) hasil.total_baris += jumlah;
+    }
+  } catch (err) {
+    hasil.terhubung = false;
+    hasil.pesan_error =
+      err instanceof Error ? err.message : 'Gagal membaca metadata D1.';
+  }
+
+  return hasil;
+}
+
+function kumpulkanStatusIntegrasi(env) {
+  return [
+    {
+      nama: 'IMAGEKIT-PUBLIC-KEY',
+      siap: Boolean(String(env?.['IMAGEKIT-PUBLIC-KEY'] || '').trim()),
+    },
+    {
+      nama: 'IMAGEKIT-PRIVATE-KEY',
+      siap: Boolean(String(env?.['IMAGEKIT-PRIVATE-KEY'] || '').trim()),
+    },
+    {
+      nama: 'IMAGEKIT-URL-ENDPOINT',
+      siap: Boolean(String(env?.['IMAGEKIT-URL-ENDPOINT'] || '').trim()),
+    },
+    {
+      nama: 'IMAGEKIT-UPLOAD-FOLDER',
+      siap: Boolean(String(env?.['IMAGEKIT-UPLOAD-FOLDER'] || '').trim()),
+    },
+    {
+      nama: 'GOOGLE-APPS-SCRIPT-URL',
+      siap: Boolean(validasiUrlAppsScript(env?.['GOOGLE-APPS-SCRIPT-URL'])),
+    },
+    {
+      nama: 'GOOGLE-DRIVE-FOLDER-ID',
+      siap: Boolean(String(env?.['GOOGLE-DRIVE-FOLDER-ID'] || '').trim()),
+    },
+  ];
+}
+
+function bangunHalamanPreview(infoD1, integrasi, waktuIso) {
+  const statusTeks = infoD1.terhubung
+    ? 'Terhubung'
+    : infoD1.binding_ada
+      ? 'Gagal Terhubung'
+      : 'Belum Terhubung';
+  const statusKelas = infoD1.terhubung ? 'ok' : 'err';
+
+  const barisTabelHtml =
+    infoD1.daftar_tabel.length > 0
+      ? infoD1.daftar_tabel
+          .map(
+            (t, idx) => `
+            <tr>
+              <td class="num">${idx + 1}</td>
+              <td class="mono">${escapeHtml(t.nama)}</td>
+              <td class="num">${t.jumlah >= 0 ? t.jumlah.toLocaleString('id-ID') : '—'}</td>
+            </tr>`,
+          )
+          .join('')
+      : `<tr><td colspan="3" class="empty">${escapeHtml(
+          infoD1.pesan_error ||
+            'Belum ada tabel di database. Jalankan schema.sql terlebih dahulu.',
+        )}</td></tr>`;
+
+  const barisIntegrasiHtml = integrasi
+    .map(
+      (item) => `
+        <li>
+          <span class="mono">${escapeHtml(item.nama)}</span>
+          <span class="state ${item.siap ? 'ok' : 'muted'}">${
+            item.siap ? 'Terisi' : 'Kosong'
+          }</span>
+        </li>`,
+    )
+    .join('');
+
+  const html = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>GMG Worker API — Status D1</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f5f7;
+      --card: #ffffff;
+      --border: #dfe3e8;
+      --text: #16191d;
+      --muted: #626b75;
+      --ok: #15803d;
+      --ok-bg: #ecfdf3;
+      --err: #b91c1c;
+      --err-bg: #fef2f2;
+      --row: #f9fafb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111316;
+        --card: #181b20;
+        --border: #2a3038;
+        --text: #f1f3f5;
+        --muted: #98a2ad;
+        --ok: #4ade80;
+        --ok-bg: rgba(34, 197, 94, 0.14);
+        --err: #f87171;
+        --err-bg: rgba(239, 68, 68, 0.14);
+        --row: #1d2128;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    .sub { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge.ok { color: var(--ok); background: var(--ok-bg); }
+    .badge.err { color: var(--err); background: var(--err-bg); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin-bottom: 16px;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px 16px;
+      margin: 0;
+    }
+    .grid dt { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+    .grid dd { margin: 0; font-weight: 500; word-break: break-all; }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-top: 1px solid var(--border);
+    }
+    th {
+      border-top: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    tbody tr:nth-child(even) { background: var(--row); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; width: 90px; }
+    th.num { text-align: right; }
+    td.num:first-child, th.num:first-child { text-align: left; width: 48px; }
+    .empty { text-align: center; color: var(--muted); padding: 18px 10px; }
+    ul.kv { list-style: none; margin: 0; padding: 0; }
+    ul.kv li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-top: 1px solid var(--border);
+      gap: 12px;
+    }
+    ul.kv li:first-child { border-top: 0; padding-top: 0; }
+    ul.kv li:last-child { padding-bottom: 0; }
+    .state { font-size: 12px; font-weight: 600; }
+    .state.ok { color: var(--ok); }
+    .state.muted { color: var(--muted); }
+    footer {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>GMG Cloudflare Worker API</h1>
+        <p class="sub">PT Galaksi Mitra Gemilang · https://web.pt-gmg-id.workers.dev</p>
+      </div>
+      <span class="badge ${statusKelas}">D1: ${escapeHtml(statusTeks)}</span>
+    </header>
+
+    <section class="card">
+      <h2>Informasi Database D1</h2>
+      <dl class="grid">
+        <div>
+          <dt>Binding</dt>
+          <dd class="mono">env.${escapeHtml(infoD1.nama_binding)}</dd>
+        </div>
+        <div>
+          <dt>Nama Database</dt>
+          <dd class="mono">${escapeHtml(infoD1.nama_database)}</dd>
+        </div>
+        <div>
+          <dt>Jumlah Tabel</dt>
+          <dd>${infoD1.daftar_tabel.length.toLocaleString('id-ID')} tabel</dd>
+        </div>
+        <div>
+          <dt>Total Baris Data</dt>
+          <dd>${infoD1.total_baris.toLocaleString('id-ID')} baris</dd>
+        </div>
+        <div style="grid-column: 1 / -1;">
+          <dt>Database ID</dt>
+          <dd class="mono">${escapeHtml(infoD1.id_database)}</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Daftar Tabel Terdeteksi (${infoD1.daftar_tabel.length})</h2>
+      <table>
+        <thead>
+          <tr>
+            <th class="num">#</th>
+            <th>Nama Tabel</th>
+            <th class="num">Baris</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${barisTabelHtml}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Status Variabel Lingkungan</h2>
+      <ul class="kv">
+        ${barisIntegrasiHtml}
+      </ul>
+    </section>
+
+    <footer>
+      <span>Endpoint cek JSON: <span class="mono">/api/kesehatan</span> · <span class="mono">/?format=json</span></span>
+      <span>Diperiksa: <span class="mono">${escapeHtml(waktuIso)}</span></span>
+    </footer>
+  </div>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: infoD1.terhubung ? 200 : 503,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, private',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const metode = request.method.toUpperCase();
+
+    if (metode === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...bangunHeaderCors(request, env),
+          'Access-Control-Max-Age': '86400',
+        },
+      });
+    }
+
+    // Preview status Worker & deteksi tabel D1 pada root "/"
+    if (path === '/' && metode === 'GET') {
+      const infoD1 = await kumpulkanInfoD1(env);
+      const integrasi = kumpulkanStatusIntegrasi(env);
+      const waktuIso = sekarangIso();
+      const mintaJson =
+        url.searchParams.get('format') === 'json' ||
+        (request.headers.get('Accept') || '').includes('application/json');
+
+      if (mintaJson) {
+        return responsJson(
+          infoD1.terhubung ? 200 : 503,
+          {
+            ok: infoD1.terhubung,
+            layanan: 'portal-admin-gmg',
+            d1: {
+              binding: infoD1.nama_binding,
+              nama_database: infoD1.nama_database,
+              id_database: infoD1.id_database,
+              terhubung: infoD1.terhubung,
+              jumlah_tabel: infoD1.daftar_tabel.length,
+              total_baris: infoD1.total_baris,
+              tabel: infoD1.daftar_tabel,
+              ...(infoD1.pesan_error ? { pesan_error: infoD1.pesan_error } : {}),
+            },
+            integrasi: Object.fromEntries(
+              integrasi.map((item) => [item.nama, item.siap]),
+            ),
+            waktu: waktuIso,
+          },
+          request,
+          env,
+        );
+      }
+
+      return bangunHalamanPreview(infoD1, integrasi, waktuIso);
+    }
+
+    if (!env.D1) {
+      return responsJson(
+        500,
+        {
+          ok: false,
+          pesan:
+            'Binding database D1 (variabel D1 -> database-gmg) belum dikonfigurasi.',
+        },
+        request,
+        env,
+      );
+    }
+
+    try {
+      // 1. Pemeriksaan kesehatan layanan (tanpa membuka kredensial)
+      if (path === '/api/kesehatan' && metode === 'GET') {
+        const cek = await env.D1.prepare('SELECT 1 AS aktif').first();
+        return responsJson(
+          200,
+          {
+            ok: true,
+            layanan: 'portal-admin-gmg',
+            database_siap: Boolean(cek && cek.aktif === 1),
+            imagekit_siap: Boolean(String(env['IMAGEKIT-PRIVATE-KEY'] || '').trim()),
+            gdrive_siap: Boolean(
+              validasiUrlAppsScript(env['GOOGLE-APPS-SCRIPT-URL']),
+            ),
+            waktu: sekarangIso(),
+          },
+          request,
+          env,
+        );
+      }
+
+      // 2. Formulir kontak publik (seluruh secret email tersimpan di Cloudflare)
+      if (path === '/api/kontak' && metode === 'POST') {
+        const body = await bacaJsonAman(request);
+        const nama = bersihkanTeks(body?.nama, 120);
+        const email = bersihkanTeks(body?.email, 160).toLowerCase();
+        const pesan = bersihkanTeks(body?.pesan, 3000);
+        if (nama.length < 2 || !REGEX_EMAIL.test(email) || pesan.length < 10) {
+          return responsJson(
+            400,
+            {
+              ok: false,
+              pesan: 'Nama, email valid, dan pesan (min. 10 karakter) wajib diisi.',
+            },
+            request,
+            env,
+          );
+        }
+        const idProspek = buatId('prk');
+        await catatLogAudit(env, null, 'prospek_masuk', 'kontak_publik', idProspek, {
+          nama,
+          email,
+          perusahaan: bersihkanTeks(body?.perusahaan, 140),
+          telepon: bersihkanTeks(body?.telepon, 40),
+          divisi: bersihkanTeks(body?.divisi, 40),
+          pesan,
+        });
+
+        let emailTerkirim = false;
+        const emailApiKey = String(env.EMAIL_PROVIDER_API_KEY || '').trim();
+        const emailEndpoint = validasiUrlHttps(env.EMAIL_PROVIDER_ENDPOINT);
+        const emailDari = bersihkanTeks(env.CONTACT_FROM_EMAIL, 160);
+        const emailTujuan = bersihkanTeks(env.CONTACT_NOTIFY_EMAIL, 160);
+        if (emailApiKey && emailEndpoint && emailDari && emailTujuan) {
+          try {
+            const resp = await fetch(emailEndpoint, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${emailApiKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                from: emailDari,
+                to: [emailTujuan],
+                reply_to: email,
+                subject: `Prospek Baru GMG: ${nama}`,
+                text: `Nama: ${nama}\nEmail: ${email}\nPerusahaan: ${bersihkanTeks(body?.perusahaan, 140)}\nTelepon: ${bersihkanTeks(body?.telepon, 40)}\n\n${pesan}`,
+              }),
+            });
+            emailTerkirim = resp.ok;
+          } catch {
+            emailTerkirim = false;
+          }
+        }
+
+        return responsJson(
+          201,
+          {
+            ok: true,
+            id: idProspek,
+            email_terkirim: emailTerkirim,
+            pesan: 'Pesan Anda berhasil diterima oleh tim GMG.',
+          },
+          request,
+          env,
+        );
+      }
+
+      // 3. Autentikasi publik
+      if (path === '/api/auth/bootstrap' && metode === 'POST') {
+        return await tanganiBootstrapAdmin(request, env);
+      }
+      if (path === '/api/auth/login' && metode === 'POST') {
+        return await tanganiLogin(request, env);
+      }
+
+      const sesi = await verifikasiSesi(request, env);
+      if (path === '/api/auth/logout' && metode === 'POST') {
+        return await tanganiLogout(request, env, sesi);
+      }
+      if (path === '/api/auth/sesi' && metode === 'GET') {
+        if (!sesi) {
+          return responsJson(
+            401,
+            { ok: false, pesan: 'Sesi tidak valid atau sudah kedaluwarsa.' },
+            request,
+            env,
+          );
+        }
+        return responsJson(
+          200,
+          { ok: true, pengguna: sesi.pengguna },
+          request,
+          env,
+        );
+      }
+
+      // Seluruh endpoint di bawah ini wajib login
+      if (!sesi) {
+        return responsJson(
+          401,
+          { ok: false, pesan: 'Autentikasi admin diperlukan.' },
+          request,
+          env,
+        );
+      }
+
+      if (path === '/api/status-integrasi' && metode === 'GET') {
+        return responsJson(
+          200,
+          {
+            ok: true,
+            database_siap: true,
+            imagekit_siap: Boolean(String(env['IMAGEKIT-PRIVATE-KEY'] || '').trim()),
+            imagekit_url_endpoint:
+              validasiUrlHttps(env['IMAGEKIT-URL-ENDPOINT']) || null,
+            gdrive_siap: Boolean(
+              validasiUrlAppsScript(env['GOOGLE-APPS-SCRIPT-URL']),
+            ),
+            email_siap: Boolean(
+              String(env.EMAIL_PROVIDER_API_KEY || '').trim() &&
+                validasiUrlHttps(env.EMAIL_PROVIDER_ENDPOINT),
+            ),
+          },
+          request,
+          env,
+        );
+      }
+      const pelaku = sesi.pengguna;
+
+      // Helper cek izin cepat
+      const tolakJikaTidakBerizin = (izin) => {
+        if (!memilikiIzin(pelaku.peran, izin)) {
+          return responsJson(
+            403,
+            { ok: false, pesan: 'Anda tidak memiliki hak akses untuk aksi ini.' },
+            request,
+            env,
+          );
+        }
+        return null;
+      };
+
+      const segmen = path.split('/').filter(Boolean); // ['api', modul, id?, sub?]
+
+      // 2b. Sinkronisasi Optimal D1 (/api/sinkron/versi & /api/sinkron/batch)
+      if (segmen[0] === 'api' && segmen[1] === 'sinkron') {
+        if (segmen[2] === 'versi' && metode === 'GET') {
+          const mentah = String(url.searchParams.get('modul') || '').trim();
+          const diminta = mentah
+            ? mentah
+                .split(',')
+                .map((m) => m.trim())
+                .filter((m) => Boolean(MODUL_SINKRON_TABEL[m]))
+            : DAFTAR_MODUL_SINKRON;
+          const diizinkan = diminta.filter((m) =>
+            memilikiIzin(pelaku.peran, `baca:${m}`),
+          );
+          if (diizinkan.length === 0) {
+            return responsJson(
+              403,
+              { ok: false, pesan: 'Tidak ada modul sinkronisasi yang dapat diakses.' },
+              request,
+              env,
+            );
+          }
+
+          const paksaSegar = url.searchParams.get('segar') === '1';
+          const petaVersi = {};
+          const sidik = [];
+          for (const m of diizinkan) {
+            const info = await ambilInfoVersiModul(env, m, paksaSegar);
+            if (info) {
+              petaVersi[m] = info;
+              sidik.push(`${m}:${info.versi}:${info.jumlah}:${info.diperbarui_terakhir}`);
+            }
+          }
+          const etagGabungan = `W/"gmg-ver-${await sha256Hex(sidik.join('|')).then((h) => h.slice(0, 20))}"`;
+          if (cocokEtag(request, etagGabungan)) {
+            return responsNotModified(request, env, etagGabungan);
+          }
+          return responsJson(
+            200,
+            {
+              ok: true,
+              versi: petaVersi,
+              diperiksa_pada: sekarangIso(),
+            },
+            request,
+            env,
+            {
+              ETag: etagGabungan,
+              'X-GMG-Cache-State': 'version-map',
+            },
+          );
+        }
+
+        if (segmen[2] === 'batch' && metode === 'POST') {
+          const body = await bacaJsonAman(request);
+          const operasi = Array.isArray(body?.operasi) ? body.operasi.slice(0, 50) : [];
+          if (operasi.length === 0) {
+            return responsJson(
+              400,
+              { ok: false, pesan: 'Daftar operasi batch wajib diisi.' },
+              request,
+              env,
+            );
+          }
+          const waktu = sekarangIso();
+          const hasil = [];
+          const disiapkan = [];
+          const modulTerdampak = new Set();
+
+          for (const op of operasi) {
+            const item = await bangunStatementBatchItem(env, pelaku, op, waktu);
+            if (!item.ok) {
+              hasil.push({
+                ok: false,
+                modul: item.modul,
+                id: item.id,
+                pesan: item.alasan,
+              });
+              continue;
+            }
+            disiapkan.push(item);
+          }
+
+          if (disiapkan.length > 0) {
+            await env.D1.batch(disiapkan.map((i) => i.stmt));
+            for (const i of disiapkan) {
+              modulTerdampak.add(i.modul);
+              hasil.push({
+                ok: true,
+                modul: i.modul,
+                aksi: i.aksi,
+                id: i.id,
+                diperbarui_pada: waktu,
+              });
+            }
+          }
+
+          const versiTerbaru = {};
+          for (const modul of modulTerdampak) {
+            const v = catatPerubahanModul(modul, waktu);
+            const info = await ambilInfoVersiModul(env, modul, true);
+            versiTerbaru[modul] = info || { modul, versi: v, diperbarui_terakhir: waktu };
+          }
+          if (modulTerdampak.size > 0) {
+            await catatLogAudit(env, pelaku, 'sinkron_batch', 'd1_sync', null, {
+              jumlah_sukses: disiapkan.length,
+              modul: [...modulTerdampak],
+            });
+          }
+
+          return responsJson(
+            200,
+            {
+              ok: true,
+              jumlah_sukses: disiapkan.length,
+              jumlah_gagal: hasil.length - disiapkan.length,
+              hasil,
+              versi: versiTerbaru,
+              waktu,
+            },
+            request,
+            env,
+          );
+        }
+      }
+
+      // 3. Pengguna (/api/pengguna) — khusus super_admin
+      if (segmen[0] === 'api' && segmen[1] === 'pengguna') {
+        if (pelaku.peran !== 'super_admin') {
+          return responsJson(
+            403,
+            { ok: false, pesan: 'Hanya super_admin yang dapat mengelola pengguna.' },
+            request,
+            env,
+          );
+        }
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const { results } = await env.D1.prepare(
+            `SELECT id, email, nama_lengkap, peran, aktif, dibuat_pada, diperbarui_pada FROM pengguna ORDER BY dibuat_pada DESC`,
+          ).all();
+          return responsJson(200, { ok: true, data: results || [] }, request, env);
+        }
+        if (!idTarget && metode === 'POST') {
+          const body = await bacaJsonAman(request);
+          const email = bersihkanTeks(body?.email, 160).toLowerCase();
+          const namaLengkap = bersihkanTeks(body?.nama_lengkap, 120);
+          const peran = bersihkanTeks(body?.peran, 30);
+          const kataSandi = String(body?.kata_sandi || '');
+          if (
+            !REGEX_EMAIL.test(email) ||
+            namaLengkap.length < 2 ||
+            !PERAN_VALID.has(peran) ||
+            kataSandi.length < 10
+          ) {
+            return responsJson(
+              400,
+              {
+                ok: false,
+                pesan:
+                  'Email valid, nama lengkap, peran sah, dan kata sandi min. 10 karakter wajib diisi.',
+              },
+              request,
+              env,
+            );
+          }
+          const idBaru = buatId('usr');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO pengguna (id, email, nama_lengkap, kata_sandi_hash, peran, aktif, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              email,
+              namaLengkap,
+              await hashKataSandi(kataSandi),
+              peran,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'pengguna', idBaru, { email, peran });
+          return responsJson(
+            201,
+            {
+              ok: true,
+              data: { id: idBaru, email, nama_lengkap: namaLengkap, peran, aktif: 1 },
+            },
+            request,
+            env,
+          );
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(
+            `SELECT id, email, nama_lengkap, peran, aktif, kata_sandi_hash FROM pengguna WHERE id = ? LIMIT 1`,
+          )
+            .bind(idTarget)
+            .first();
+          if (!lama) {
+            return responsJson(404, { ok: false, pesan: 'Pengguna tidak ditemukan.' }, request, env);
+          }
+          const namaLengkap = body?.nama_lengkap
+            ? bersihkanTeks(body.nama_lengkap, 120)
+            : lama.nama_lengkap;
+          const peran =
+            body?.peran && PERAN_VALID.has(String(body.peran))
+              ? String(body.peran)
+              : lama.peran;
+          const aktif =
+            typeof body?.aktif === 'number' || typeof body?.aktif === 'boolean'
+              ? body.aktif
+                ? 1
+                : 0
+              : Number(lama.aktif);
+          const kataSandiBaru = String(body?.kata_sandi || '');
+          const hashBaru =
+            kataSandiBaru.length >= 10
+              ? await hashKataSandi(kataSandiBaru)
+              : lama.kata_sandi_hash;
+          await env.D1.prepare(
+            `UPDATE pengguna SET nama_lengkap = ?, peran = ?, aktif = ?, kata_sandi_hash = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(namaLengkap, peran, aktif, hashBaru, sekarangIso(), idTarget)
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'pengguna', idTarget, { peran, aktif });
+          return responsJson(200, { ok: true, id: idTarget }, request, env);
+        }
+        if (idTarget && metode === 'DELETE') {
+          if (idTarget === pelaku.id) {
+            return responsJson(
+              400,
+              { ok: false, pesan: 'Tidak dapat menghapus akun yang sedang digunakan.' },
+              request,
+              env,
+            );
+          }
+          await env.D1.prepare(`DELETE FROM pengguna WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'pengguna', idTarget);
+          return responsJson(200, { ok: true, id: idTarget }, request, env);
+        }
+      }
+
+      // 4. Log Audit (/api/log-audit)
+      if (segmen[0] === 'api' && segmen[1] === 'log-audit' && metode === 'GET') {
+        const err = tolakJikaTidakBerizin('baca:log_audit');
+        if (err) return err;
+        const batas = Math.min(200, validasiAngkaBulat(url.searchParams.get('batas') || 100, 1) || 100);
+        const { results } = await env.D1.prepare(
+          `SELECT id, id_pelaku, email_pelaku, peran_pelaku, aksi, jenis_sumber_daya, id_sumber_daya, detail_json, dibuat_pada
+             FROM log_audit ORDER BY dibuat_pada DESC LIMIT ?`,
+        )
+          .bind(batas)
+          .all();
+        return responsJson(200, { ok: true, data: results || [] }, request, env);
+      }
+
+      // 5. Pencapaian / Milestone (/api/pencapaian)
+      if (segmen[0] === 'api' && segmen[1] === 'pencapaian') {
+        const idTarget = segmen[2];
+        const sub = segmen[3];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:pencapaian');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'pencapaian');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = sejakIso
+            ? await env.D1.prepare(
+                `SELECT * FROM pencapaian WHERE diperbarui_pada > ? ORDER BY target_waktu ASC, dibuat_pada DESC`,
+              )
+                .bind(sejakIso)
+                .all()
+            : await env.D1.prepare(
+                `SELECT * FROM pencapaian ORDER BY target_waktu ASC, dibuat_pada DESC`,
+              ).all();
+          const { results: riwayat } = sejakIso && (results || []).length === 0
+            ? { results: [] }
+            : await env.D1.prepare(
+                `SELECT * FROM riwayat_pencapaian ORDER BY dibuat_pada DESC`,
+              ).all();
+          const petaRiwayat = new Map();
+          for (const r of riwayat || []) {
+            if (!petaRiwayat.has(r.id_pencapaian)) petaRiwayat.set(r.id_pencapaian, []);
+            petaRiwayat.get(r.id_pencapaian).push(r);
+          }
+          const gabungan = (results || []).map((p) => ({
+            ...p,
+            riwayat_pencapaian: petaRiwayat.get(p.id) || [],
+          }));
+          return await responsKoleksiOptimal(
+            request,
+            env,
+            'pencapaian',
+            gabungan,
+            sejakIso,
+            infoVersi,
+          );
+        }
+        if (idTarget && sub === 'riwayat' && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:pencapaian');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const induk = await env.D1.prepare(`SELECT * FROM pencapaian WHERE id = ? LIMIT 1`)
+            .bind(idTarget)
+            .first();
+          if (!induk) {
+            return responsJson(404, { ok: false, pesan: 'Pencapaian tidak ditemukan.' }, request, env);
+          }
+          const progres = validasiAngkaBulat(body?.progres_persen, 0);
+          if (progres === null || progres > 100) {
+            return responsJson(400, { ok: false, pesan: 'Progres harus 0–100.' }, request, env);
+          }
+          const status = bersihkanTeks(body?.status || (progres >= 100 ? 'tercapai' : progres > 0 ? 'proses' : 'belum'), 20);
+          const waktu = sekarangIso();
+          const idRiwayat = buatId('rwyp');
+          await env.D1.batch([
+            env.D1.prepare(
+              `INSERT INTO riwayat_pencapaian (id, id_pencapaian, progres_persen, progres_sebelumnya, status, status_sebelumnya, catatan_pencapaian, oleh_nama, dibuat_pada)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).bind(
+              idRiwayat,
+              idTarget,
+              progres,
+              induk.progres_persen,
+              status,
+              induk.status,
+              bersihkanTeks(body?.catatan_pencapaian, 1000),
+              pelaku.nama_lengkap,
+              waktu,
+            ),
+            env.D1.prepare(
+              `UPDATE pencapaian SET progres_persen = ?, status = ?, pernah_diperbarui = 1, diperbarui_oleh_nama = ?, diperbarui_pada = ? WHERE id = ?`,
+            ).bind(progres, status, pelaku.nama_lengkap, waktu, idTarget),
+          ]);
+          await catatLogAudit(env, pelaku, 'perbarui_progres', 'pencapaian', idTarget, { progres, status });
+          return responsMutasiOptimal(201, 'pencapaian', idRiwayat, request, env, waktu);
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:pencapaian');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const judul = bersihkanTeks(body?.judul, 200);
+          if (!judul) {
+            return responsJson(400, { ok: false, pesan: 'Judul pencapaian wajib diisi.' }, request, env);
+          }
+          const idBaru = buatId('ms');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO pencapaian (id, fase, judul, deskripsi, penanggung_jawab, target_waktu, status, progres_persen, bukti_pencapaian, kustom, pernah_diperbarui, diperbarui_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              bersihkanTeks(body?.fase || 'Target Internal', 80),
+              judul,
+              bersihkanTeks(body?.deskripsi, 2000),
+              bersihkanTeks(body?.penanggung_jawab || pelaku.nama_lengkap, 120),
+              bersihkanTeks(body?.target_waktu || waktu.slice(0, 10), 40),
+              bersihkanTeks(body?.status || 'belum', 20),
+              Math.min(100, validasiAngkaBulat(body?.progres_persen || 0, 0) || 0),
+              bersihkanTeks(body?.bukti_pencapaian, 500),
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'pencapaian', idBaru, { judul });
+          return responsMutasiOptimal(201, 'pencapaian', idBaru, request, env, waktu);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:pencapaian');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM pencapaian WHERE id = ? LIMIT 1`)
+            .bind(idTarget)
+            .first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Pencapaian tidak ditemukan.' }, request, env);
+          await env.D1.prepare(
+            `UPDATE pencapaian SET fase = ?, judul = ?, deskripsi = ?, penanggung_jawab = ?, target_waktu = ?, status = ?, progres_persen = ?, bukti_pencapaian = ?, pernah_diperbarui = 1, diperbarui_oleh_nama = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.fase ?? lama.fase, 80),
+              bersihkanTeks(body?.judul ?? lama.judul, 200),
+              bersihkanTeks(body?.deskripsi ?? lama.deskripsi, 2000),
+              bersihkanTeks(body?.penanggung_jawab ?? lama.penanggung_jawab, 120),
+              bersihkanTeks(body?.target_waktu ?? lama.target_waktu, 40),
+              bersihkanTeks(body?.status ?? lama.status, 20),
+              Math.min(100, validasiAngkaBulat(body?.progres_persen ?? lama.progres_persen, 0) ?? lama.progres_persen),
+              bersihkanTeks(body?.bukti_pencapaian ?? lama.bukti_pencapaian, 500),
+              pelaku.nama_lengkap,
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'pencapaian', idTarget);
+          return responsMutasiOptimal(200, 'pencapaian', idTarget, request, env);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:pencapaian');
+          if (err) return err;
+          await env.D1.prepare(`DELETE FROM pencapaian WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'pencapaian', idTarget);
+          return responsMutasiOptimal(200, 'pencapaian', idTarget, request, env);
+        }
+      }
+
+      // 6. Keuangan Umum (/api/keuangan) — dengan pembersihan ImageKit otomatis saat hapus
+      if (segmen[0] === 'api' && segmen[1] === 'keuangan') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:keuangan');
+          if (err) return err;
+          const jenis = bersihkanTeks(url.searchParams.get('jenis') || '', 20);
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = !jenis ? await ambilInfoVersiModul(env, 'keuangan') : null;
+          if (!jenis && !sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = jenis
+            ? sejakIso
+              ? await env.D1.prepare(`SELECT * FROM keuangan WHERE jenis = ? AND diperbarui_pada > ? ORDER BY tanggal DESC, dibuat_pada DESC`).bind(jenis, sejakIso).all()
+              : await env.D1.prepare(`SELECT * FROM keuangan WHERE jenis = ? ORDER BY tanggal DESC, dibuat_pada DESC`).bind(jenis).all()
+            : sejakIso
+              ? await env.D1.prepare(`SELECT * FROM keuangan WHERE diperbarui_pada > ? ORDER BY tanggal DESC, dibuat_pada DESC`).bind(sejakIso).all()
+              : await env.D1.prepare(`SELECT * FROM keuangan ORDER BY tanggal DESC, dibuat_pada DESC`).all();
+          return await responsKoleksiOptimal(request, env, 'keuangan', results || [], sejakIso, infoVersi);
+        }
+        if (idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:keuangan');
+          if (err) return err;
+          const item = await env.D1.prepare(`SELECT * FROM keuangan WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!item) return responsJson(404, { ok: false, pesan: 'Transaksi tidak ditemukan.' }, request, env);
+          return responsJson(200, { ok: true, data: item }, request, env);
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:keuangan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const nominal = validasiAngkaBulat(body?.nominal_rp, 1);
+          const deskripsi = bersihkanTeks(body?.deskripsi, 400);
+          if (!nominal || !deskripsi) {
+            return responsJson(400, { ok: false, pesan: 'Deskripsi dan nominal_rp (> 0) wajib diisi.' }, request, env);
+          }
+          const idBaru = buatId('keu');
+          const waktu = sekarangIso();
+          const urlBukti = validasiUrlHttps(body?.url_bukti_imagekit);
+          await env.D1.prepare(
+            `INSERT INTO keuangan (id, tanggal, jenis, kategori_pos, divisi, deskripsi, nominal_rp, referensi_dokumen, id_rencana, url_bukti_imagekit, nama_berkas_bukti, id_berkas_imagekit, dicatat_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              bersihkanTeks(body?.tanggal || waktu.slice(0, 10), 20),
+              bersihkanTeks(body?.jenis || 'pengeluaran', 20),
+              bersihkanTeks(body?.kategori_pos || 'Biaya Kantor & Digital', 80),
+              bersihkanTeks(body?.divisi || 'korporat', 30),
+              deskripsi,
+              nominal,
+              bersihkanTeks(body?.referensi_dokumen, 120),
+              body?.id_rencana ? bersihkanTeks(body.id_rencana, 80) : null,
+              urlBukti,
+              body?.nama_berkas_bukti ? bersihkanTeks(body.nama_berkas_bukti, 140) : null,
+              body?.id_berkas_imagekit ? bersihkanTeks(body.id_berkas_imagekit, 120) : null,
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'keuangan', idBaru, { nominal_rp: nominal });
+          return responsMutasiOptimal(201, 'keuangan', idBaru, request, env, waktu);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:keuangan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM keuangan WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Transaksi tidak ditemukan.' }, request, env);
+          const idBerkasBaru = body?.id_berkas_imagekit !== undefined
+            ? (body.id_berkas_imagekit ? bersihkanTeks(body.id_berkas_imagekit, 120) : null)
+            : lama.id_berkas_imagekit;
+          const urlBuktiBaru = body?.url_bukti_imagekit !== undefined
+            ? validasiUrlHttps(body.url_bukti_imagekit)
+            : lama.url_bukti_imagekit;
+          await env.D1.prepare(
+            `UPDATE keuangan SET tanggal = ?, jenis = ?, kategori_pos = ?, divisi = ?, deskripsi = ?, nominal_rp = ?, referensi_dokumen = ?, id_rencana = ?, url_bukti_imagekit = ?, nama_berkas_bukti = ?, id_berkas_imagekit = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.tanggal ?? lama.tanggal, 20),
+              bersihkanTeks(body?.jenis ?? lama.jenis, 20),
+              bersihkanTeks(body?.kategori_pos ?? lama.kategori_pos, 80),
+              bersihkanTeks(body?.divisi ?? lama.divisi, 30),
+              bersihkanTeks(body?.deskripsi ?? lama.deskripsi, 400),
+              validasiAngkaBulat(body?.nominal_rp ?? lama.nominal_rp, 1) || lama.nominal_rp,
+              bersihkanTeks(body?.referensi_dokumen ?? lama.referensi_dokumen, 120),
+              body?.id_rencana !== undefined ? (body.id_rencana ? bersihkanTeks(body.id_rencana, 80) : null) : lama.id_rencana,
+              urlBuktiBaru,
+              body?.nama_berkas_bukti !== undefined ? (body.nama_berkas_bukti ? bersihkanTeks(body.nama_berkas_bukti, 140) : null) : lama.nama_berkas_bukti,
+              idBerkasBaru,
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          if (lama.id_berkas_imagekit && lama.id_berkas_imagekit !== idBerkasBaru) {
+            await hapusBerkasImageKit(env, lama.id_berkas_imagekit);
+          }
+          await catatLogAudit(env, pelaku, 'ubah', 'keuangan', idTarget);
+          return responsMutasiOptimal(200, 'keuangan', idTarget, request, env);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:keuangan');
+          if (err) return err;
+          const lama = await env.D1.prepare(`SELECT id_berkas_imagekit FROM keuangan WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          await env.D1.prepare(`DELETE FROM keuangan WHERE id = ?`).bind(idTarget).run();
+          if (lama?.id_berkas_imagekit) {
+            await hapusBerkasImageKit(env, lama.id_berkas_imagekit);
+          }
+          await catatLogAudit(env, pelaku, 'hapus', 'keuangan', idTarget);
+          return responsMutasiOptimal(200, 'keuangan', idTarget, request, env);
+        }
+      }
+
+      // 7. Rencana Anggaran (/api/rencana-anggaran)
+      if (segmen[0] === 'api' && segmen[1] === 'rencana-anggaran') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:rencana_anggaran');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'rencana_anggaran');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = sejakIso
+            ? await env.D1.prepare(`SELECT * FROM rencana_anggaran WHERE diperbarui_pada > ? ORDER BY tipe ASC, pos_anggaran ASC`).bind(sejakIso).all()
+            : await env.D1.prepare(`SELECT * FROM rencana_anggaran ORDER BY tipe ASC, pos_anggaran ASC`).all();
+          return await responsKoleksiOptimal(request, env, 'rencana_anggaran', results || [], sejakIso, infoVersi);
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:rencana_anggaran');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const pos = bersihkanTeks(body?.pos_anggaran, 160);
+          if (!pos) return responsJson(400, { ok: false, pesan: 'pos_anggaran wajib diisi.' }, request, env);
+          const idBaru = buatId('ra');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO rencana_anggaran (id, pos_anggaran, tipe, keterangan, anggaran_rp, bulan_1_rp, bulan_2_rp, bulan_3_rp, kustom, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              pos,
+              bersihkanTeks(body?.tipe || 'biaya', 20),
+              bersihkanTeks(body?.keterangan, 500),
+              validasiAngkaBulat(body?.anggaran_rp || 0, 0) || 0,
+              validasiAngkaBulat(body?.bulan_1_rp || 0, 0) || 0,
+              validasiAngkaBulat(body?.bulan_2_rp || 0, 0) || 0,
+              validasiAngkaBulat(body?.bulan_3_rp || 0, 0) || 0,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'rencana_anggaran', idBaru);
+          return responsMutasiOptimal(201, 'rencana_anggaran', idBaru, request, env, waktu);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:rencana_anggaran');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM rencana_anggaran WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Pos anggaran tidak ditemukan.' }, request, env);
+          await env.D1.prepare(
+            `UPDATE rencana_anggaran SET pos_anggaran = ?, tipe = ?, keterangan = ?, anggaran_rp = ?, bulan_1_rp = ?, bulan_2_rp = ?, bulan_3_rp = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.pos_anggaran ?? lama.pos_anggaran, 160),
+              bersihkanTeks(body?.tipe ?? lama.tipe, 20),
+              bersihkanTeks(body?.keterangan ?? lama.keterangan, 500),
+              validasiAngkaBulat(body?.anggaran_rp ?? lama.anggaran_rp, 0) ?? lama.anggaran_rp,
+              validasiAngkaBulat(body?.bulan_1_rp ?? lama.bulan_1_rp, 0) ?? lama.bulan_1_rp,
+              validasiAngkaBulat(body?.bulan_2_rp ?? lama.bulan_2_rp, 0) ?? lama.bulan_2_rp,
+              validasiAngkaBulat(body?.bulan_3_rp ?? lama.bulan_3_rp, 0) ?? lama.bulan_3_rp,
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'rencana_anggaran', idTarget);
+          return responsMutasiOptimal(200, 'rencana_anggaran', idTarget, request, env);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:rencana_anggaran');
+          if (err) return err;
+          await env.D1.prepare(`DELETE FROM rencana_anggaran WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'rencana_anggaran', idTarget);
+          return responsMutasiOptimal(200, 'rencana_anggaran', idTarget, request, env);
+        }
+      }
+
+      // 8. Catatan & Lampiran Gambar ImageKit (/api/catatan)
+      if (segmen[0] === 'api' && segmen[1] === 'catatan') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:catatan');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'catatan');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = sejakIso
+            ? await env.D1.prepare(
+                `SELECT * FROM catatan WHERE diperbarui_pada > ? ORDER BY disematkan DESC, diperbarui_pada DESC`,
+              )
+                .bind(sejakIso)
+                .all()
+            : await env.D1.prepare(
+                `SELECT * FROM catatan ORDER BY disematkan DESC, diperbarui_pada DESC`,
+              ).all();
+          const { results: gambar } = sejakIso && (results || []).length === 0
+            ? { results: [] }
+            : await env.D1.prepare(
+                `SELECT * FROM lampiran_gambar_catatan ORDER BY diunggah_pada ASC`,
+              ).all();
+          const petaGambar = new Map();
+          for (const g of gambar || []) {
+            if (!petaGambar.has(g.id_catatan)) petaGambar.set(g.id_catatan, []);
+            petaGambar.get(g.id_catatan).push(g);
+          }
+          const gabungan = (results || []).map((c) => ({
+            ...c,
+            lampiran_gambar: petaGambar.get(c.id) || [],
+          }));
+          return await responsKoleksiOptimal(request, env, 'catatan', gabungan, sejakIso, infoVersi);
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:catatan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const judul = bersihkanTeks(body?.judul, 200);
+          const isi = String(body?.isi ?? '').trim().slice(0, 20000);
+          if (!judul || !isi) {
+            return responsJson(400, { ok: false, pesan: 'Judul dan isi catatan wajib diisi.' }, request, env);
+          }
+          const idBaru = buatId('cat');
+          const waktu = sekarangIso();
+          const daftarStmt = [
+            env.D1.prepare(
+              `INSERT INTO catatan (id, judul, kategori, isi, disematkan, status, id_penulis, nama_penulis, dibuat_pada, diperbarui_pada)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).bind(
+              idBaru,
+              judul,
+              bersihkanTeks(body?.kategori || 'Umum', 80),
+              isi,
+              body?.disematkan ? 1 : 0,
+              bersihkanTeks(body?.status || 'terbuka', 20),
+              pelaku.id,
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            ),
+          ];
+          const lampiran = Array.isArray(body?.lampiran_gambar) ? body.lampiran_gambar.slice(0, 10) : [];
+          for (const g of lampiran) {
+            daftarStmt.push(
+              env.D1.prepare(
+                `INSERT INTO lampiran_gambar_catatan (id, id_catatan, nama_berkas, tipe_mime, ukuran_byte, url_imagekit, id_berkas_imagekit, id_media_lokal, diunggah_pada)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ).bind(
+                buatId('lmp'),
+                idBaru,
+                bersihkanTeks(g?.nama_berkas || 'lampiran.jpg', 140),
+                bersihkanTeks(g?.tipe_mime || 'image/jpeg', 60),
+                validasiAngkaBulat(g?.ukuran_byte || 0, 0) || 0,
+                validasiUrlHttps(g?.url_imagekit),
+                g?.id_berkas_imagekit ? bersihkanTeks(g.id_berkas_imagekit, 120) : null,
+                g?.id_media_lokal ? bersihkanTeks(g.id_media_lokal, 120) : null,
+                waktu,
+              ),
+            );
+          }
+          await env.D1.batch(daftarStmt);
+          await catatLogAudit(env, pelaku, 'tambah', 'catatan', idBaru, { judul });
+          return responsMutasiOptimal(201, 'catatan', idBaru, request, env, waktu);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:catatan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM catatan WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Catatan tidak ditemukan.' }, request, env);
+          const waktu = sekarangIso();
+          const stmts = [
+            env.D1.prepare(
+              `UPDATE catatan SET judul = ?, kategori = ?, isi = ?, disematkan = ?, status = ?, diperbarui_pada = ? WHERE id = ?`,
+            ).bind(
+              bersihkanTeks(body?.judul ?? lama.judul, 200),
+              bersihkanTeks(body?.kategori ?? lama.kategori, 80),
+              body?.isi !== undefined ? String(body.isi).trim().slice(0, 20000) : lama.isi,
+              body?.disematkan !== undefined ? (body.disematkan ? 1 : 0) : lama.disematkan,
+              bersihkanTeks(body?.status ?? lama.status, 20),
+              waktu,
+              idTarget,
+            ),
+          ];
+          const gambarDihapus = [];
+          if (Array.isArray(body?.lampiran_gambar)) {
+            const { results: gambarLama } = await env.D1.prepare(
+              `SELECT id_berkas_imagekit FROM lampiran_gambar_catatan WHERE id_catatan = ?`,
+            ).bind(idTarget).all();
+            const idBaruSet = new Set(
+              body.lampiran_gambar
+                .map((g) => String(g?.id_berkas_imagekit || '').trim())
+                .filter(Boolean),
+            );
+            for (const gl of gambarLama || []) {
+              if (gl.id_berkas_imagekit && !idBaruSet.has(gl.id_berkas_imagekit)) {
+                gambarDihapus.push(gl.id_berkas_imagekit);
+              }
+            }
+            stmts.push(
+              env.D1.prepare(`DELETE FROM lampiran_gambar_catatan WHERE id_catatan = ?`).bind(idTarget),
+            );
+            for (const g of body.lampiran_gambar.slice(0, 10)) {
+              stmts.push(
+                env.D1.prepare(
+                  `INSERT INTO lampiran_gambar_catatan (id, id_catatan, nama_berkas, tipe_mime, ukuran_byte, url_imagekit, id_berkas_imagekit, id_media_lokal, diunggah_pada)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                ).bind(
+                  g?.id ? bersihkanTeks(g.id, 80) : buatId('lmp'),
+                  idTarget,
+                  bersihkanTeks(g?.nama_berkas || 'lampiran.jpg', 140),
+                  bersihkanTeks(g?.tipe_mime || 'image/jpeg', 60),
+                  validasiAngkaBulat(g?.ukuran_byte || 0, 0) || 0,
+                  validasiUrlHttps(g?.url_imagekit),
+                  g?.id_berkas_imagekit ? bersihkanTeks(g.id_berkas_imagekit, 120) : null,
+                  g?.id_media_lokal ? bersihkanTeks(g.id_media_lokal, 120) : null,
+                  g?.diunggah_pada ? bersihkanTeks(g.diunggah_pada, 40) : waktu,
+                ),
+              );
+            }
+          }
+          await env.D1.batch(stmts);
+          for (const idHapus of gambarDihapus) {
+            await hapusBerkasImageKit(env, idHapus);
+          }
+          await catatLogAudit(env, pelaku, 'ubah', 'catatan', idTarget);
+          return responsMutasiOptimal(200, 'catatan', idTarget, request, env, waktu);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:catatan');
+          if (err) return err;
+          const { results: gambarLama } = await env.D1.prepare(
+            `SELECT id_berkas_imagekit FROM lampiran_gambar_catatan WHERE id_catatan = ?`,
+          ).bind(idTarget).all();
+          await env.D1.prepare(`DELETE FROM catatan WHERE id = ?`).bind(idTarget).run();
+          for (const g of gambarLama || []) {
+            if (g.id_berkas_imagekit) await hapusBerkasImageKit(env, g.id_berkas_imagekit);
+          }
+          await catatLogAudit(env, pelaku, 'hapus', 'catatan', idTarget);
+          return responsMutasiOptimal(200, 'catatan', idTarget, request, env);
+        }
+      }
+
+      // 9. Upload / Hapus Media ImageKit.io Realtime (/api/media/imagekit/*)
+      if (segmen[0] === 'api' && segmen[1] === 'media' && segmen[2] === 'imagekit') {
+        if (segmen[3] === 'upload' && metode === 'POST') {
+          const ruang = url.searchParams.get('ruang') === 'catatan' ? 'catatan' : 'keuangan';
+          const err = tolakJikaTidakBerizin(ruang === 'catatan' ? 'tulis:catatan' : 'tulis:keuangan');
+          if (err) return err;
+
+          const privateKey = String(env['IMAGEKIT-PRIVATE-KEY'] || '').trim();
+          if (!privateKey) {
+            return responsJson(
+              503,
+              { ok: false, pesan: 'IMAGEKIT-PRIVATE-KEY belum dikonfigurasi pada Worker.' },
+              request,
+              env,
+            );
+          }
+          const formData = await request.formData();
+          const berkas = formData.get('file');
+          if (!(berkas instanceof File)) {
+            return responsJson(400, { ok: false, pesan: 'Pilih berkas gambar terlebih dahulu.' }, request, env);
+          }
+          if (berkas.size <= 0 || berkas.size > BATAS_UNGGAH_GAMBAR_BYTE) {
+            return responsJson(400, { ok: false, pesan: 'Ukuran gambar maksimal 5 MB.' }, request, env);
+          }
+          const tipeMime = berkas.type.toLowerCase();
+          if (!MIME_GAMBAR_DIIZINKAN.has(tipeMime)) {
+            return responsJson(400, { ok: false, pesan: 'Format wajib JPG, PNG, WebP, atau GIF.' }, request, env);
+          }
+          const bytes = new Uint8Array(await berkas.arrayBuffer());
+          if (!cekMagicBytesGambar(bytes, tipeMime)) {
+            return responsJson(400, { ok: false, pesan: 'Isi berkas tidak sesuai dengan format gambar.' }, request, env);
+          }
+          const namaAman = bersihkanNamaBerkas(berkas.name, tipeMime);
+          const baseFolderRaw = String(
+            env['IMAGEKIT-UPLOAD-FOLDER'] || '/gmg-portal',
+          )
+            .trim()
+            .replace(/\/+$/, '');
+          const baseFolder = baseFolderRaw.startsWith('/')
+            ? baseFolderRaw
+            : `/${baseFolderRaw}`;
+          const folder = `${baseFolder}/${ruang === 'catatan' ? 'catatan' : 'keuangan'}`;
+
+          const unggahForm = new FormData();
+          unggahForm.append('file', new Blob([bytes], { type: tipeMime }), namaAman);
+          unggahForm.append('fileName', namaAman);
+          unggahForm.append('folder', folder);
+          unggahForm.append('useUniqueFileName', 'true');
+
+          const resp = await fetch('https://upload.imagekit.io/api/v1/files/upload', {
+            method: 'POST',
+            headers: { Authorization: `Basic ${btoa(`${privateKey}:`)}` },
+            body: unggahForm,
+          });
+          const data = await resp.json().catch(() => null);
+          const urlAman = validasiUrlHttps(data?.url);
+          if (!resp.ok || !urlAman) {
+            return responsJson(
+              502,
+              { ok: false, pesan: data?.message || 'Gagal mengunggah ke ImageKit.io.' },
+              request,
+              env,
+            );
+          }
+          return responsJson(
+            200,
+            {
+              ok: true,
+              url_imagekit: urlAman,
+              id_berkas_imagekit: String(data?.fileId || ''),
+              nama_berkas: String(data?.name || namaAman),
+              tipe_mime: tipeMime,
+              ukuran_byte: berkas.size,
+            },
+            request,
+            env,
+          );
+        }
+
+        if (segmen[3] === 'hapus' && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:keuangan') && tolakJikaTidakBerizin('tulis:catatan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const idBerkas = bersihkanTeks(body?.id_berkas_imagekit || body?.fileId, 120);
+          if (!REGEX_ID_BERKAS_IMAGEKIT.test(idBerkas)) {
+            return responsJson(400, { ok: false, pesan: 'id_berkas_imagekit tidak valid.' }, request, env);
+          }
+          const hasil = await hapusBerkasImageKit(env, idBerkas);
+          if (!hasil.ok) {
+            return responsJson(hasil.status || 502, { ok: false, pesan: 'Gagal menghapus berkas dari ImageKit.io.' }, request, env);
+          }
+          return responsJson(200, { ok: true, id_berkas_imagekit: idBerkas }, request, env);
+        }
+      }
+
+      // 10. Dokumen G-Drive & Proxy Apps Script (/api/dokumen-gdrive & /api/gdrive)
+      if (segmen[0] === 'api' && segmen[1] === 'dokumen-gdrive') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:dokumen_gdrive');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'dokumen_gdrive');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = sejakIso
+            ? await env.D1.prepare(
+                `SELECT * FROM dokumen_gdrive WHERE diperbarui_pada > ? ORDER BY diperbarui_pada DESC`,
+              )
+                .bind(sejakIso)
+                .all()
+            : await env.D1.prepare(
+                `SELECT * FROM dokumen_gdrive ORDER BY diperbarui_pada DESC`,
+              ).all();
+          return await responsKoleksiOptimal(request, env, 'dokumen_gdrive', results || [], sejakIso, infoVersi);
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:dokumen_gdrive');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const judul = bersihkanTeks(body?.judul, 160);
+          if (!judul) return responsJson(400, { ok: false, pesan: 'Judul dokumen wajib diisi.' }, request, env);
+          const idBaru = buatId('dok');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO dokumen_gdrive (id, judul, kategori_rak, nomor_dokumen, tanggal_dokumen, divisi, ringkasan, tipe_dokumen, nama_berkas, ukuran_byte, tipe_mime, url_berkas, id_berkas_google, url_sematan_google, konten_docs, konten_sheet_json, sumber, status_arsip, diarsipkan_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              judul,
+              bersihkanTeks(body?.kategori_rak || 'Umum', 80),
+              bersihkanTeks(body?.nomor_dokumen || '-', 100),
+              bersihkanTeks(body?.tanggal_dokumen || waktu.slice(0, 10), 20),
+              bersihkanTeks(body?.divisi || 'korporat', 30),
+              bersihkanTeks(body?.ringkasan, 1000),
+              bersihkanTeks(body?.tipe_dokumen || 'file', 20),
+              body?.nama_berkas ? bersihkanTeks(body.nama_berkas, 140) : null,
+              body?.ukuran_byte ? validasiAngkaBulat(body.ukuran_byte, 0) : null,
+              body?.tipe_mime ? bersihkanTeks(body.tipe_mime, 120) : null,
+              validasiUrlHttps(body?.url_berkas, ['docs.google.com', 'drive.google.com']),
+              body?.id_berkas_google ? bersihkanTeks(body.id_berkas_google, 120) : null,
+              validasiUrlHttps(body?.url_sematan_google, ['docs.google.com', 'drive.google.com']),
+              body?.konten_docs ?? null,
+              body?.konten_sheet_json ? (typeof body.konten_sheet_json === 'string' ? body.konten_sheet_json : JSON.stringify(body.konten_sheet_json)) : null,
+              bersihkanTeks(body?.sumber || 'google_apps_script', 30),
+              bersihkanTeks(body?.status_arsip || 'aktif', 20),
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'dokumen_gdrive', idBaru, { judul });
+          return responsMutasiOptimal(201, 'dokumen_gdrive', idBaru, request, env, waktu);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:dokumen_gdrive');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM dokumen_gdrive WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Dokumen tidak ditemukan.' }, request, env);
+          await env.D1.prepare(
+            `UPDATE dokumen_gdrive SET judul = ?, kategori_rak = ?, nomor_dokumen = ?, tanggal_dokumen = ?, divisi = ?, ringkasan = ?, konten_docs = ?, konten_sheet_json = ?, status_arsip = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.judul ?? lama.judul, 160),
+              bersihkanTeks(body?.kategori_rak ?? lama.kategori_rak, 80),
+              bersihkanTeks(body?.nomor_dokumen ?? lama.nomor_dokumen, 100),
+              bersihkanTeks(body?.tanggal_dokumen ?? lama.tanggal_dokumen, 20),
+              bersihkanTeks(body?.divisi ?? lama.divisi, 30),
+              bersihkanTeks(body?.ringkasan ?? lama.ringkasan, 1000),
+              body?.konten_docs !== undefined ? body.konten_docs : lama.konten_docs,
+              body?.konten_sheet_json !== undefined
+                ? (typeof body.konten_sheet_json === 'string' ? body.konten_sheet_json : JSON.stringify(body.konten_sheet_json))
+                : lama.konten_sheet_json,
+              bersihkanTeks(body?.status_arsip ?? lama.status_arsip, 20),
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'dokumen_gdrive', idTarget);
+          return responsMutasiOptimal(200, 'dokumen_gdrive', idTarget, request, env);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:dokumen_gdrive');
+          if (err) return err;
+          const lama = await env.D1.prepare(`SELECT id_berkas_google FROM dokumen_gdrive WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          await env.D1.prepare(`DELETE FROM dokumen_gdrive WHERE id = ?`).bind(idTarget).run();
+          if (lama?.id_berkas_google && REGEX_ID_BERKAS_GOOGLE.test(lama.id_berkas_google)) {
+            await kirimKeAppsScript(env, { action: 'delete', fileId: lama.id_berkas_google });
+          }
+          await catatLogAudit(env, pelaku, 'hapus', 'dokumen_gdrive', idTarget);
+          return responsMutasiOptimal(200, 'dokumen_gdrive', idTarget, request, env);
+        }
+      }
+
+      if (segmen[0] === 'api' && segmen[1] === 'gdrive' && metode === 'POST') {
+        const body = await bacaJsonAman(request);
+        const aksi = bersihkanTeks(body?.action, 40).toLowerCase();
+        const aksiBaca = new Set(['ping', 'list', 'list_folders', 'get', 'read_doc', 'read_sheet']);
+        const izin = aksiBaca.has(aksi) ? 'baca:dokumen_gdrive' : 'tulis:dokumen_gdrive';
+        const err = tolakJikaTidakBerizin(izin);
+        if (err) return err;
+        if (aksi === 'upload' && typeof body?.contentBase64 === 'string') {
+          const maksBase64 = Math.ceil((BATAS_UNGGAH_GDRIVE_BYTE * 4) / 3) + 64;
+          if (body.contentBase64.length > maksBase64) {
+            return responsJson(400, { ok: false, pesan: 'Ukuran berkas melebihi 10 MB.' }, request, env);
+          }
+        }
+        const hasil = await kirimKeAppsScript(env, body || {});
+        if (!hasil.ok) {
+          return responsJson(
+            hasil.status,
+            { ok: false, pesan: hasil.pesan || hasil.data?.message || 'Operasi G-Drive gagal.' },
+            request,
+            env,
+          );
+        }
+        return responsJson(200, hasil.data, request, env);
+      }
+
+      // 11. Daftar Periksa Legalitas (/api/legalitas)
+      if (segmen[0] === 'api' && segmen[1] === 'legalitas') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:legalitas');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'legalitas');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results } = sejakIso
+            ? await env.D1.prepare(`SELECT * FROM daftar_periksa_legalitas WHERE diperbarui_pada > ? ORDER BY tenggat_waktu ASC`).bind(sejakIso).all()
+            : await env.D1.prepare(`SELECT * FROM daftar_periksa_legalitas ORDER BY tenggat_waktu ASC`).all();
+          return await responsKoleksiOptimal(request, env, 'legalitas', results || [], sejakIso, infoVersi);
+        }
+        if (idTarget && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:legalitas');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM daftar_periksa_legalitas WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Item legalitas tidak ditemukan.' }, request, env);
+          await env.D1.prepare(
+            `UPDATE daftar_periksa_legalitas SET kondisi_saat_ini = ?, status = ?, catatan = ?, diperbarui_oleh_email = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.kondisi_saat_ini ?? lama.kondisi_saat_ini, 500),
+              bersihkanTeks(body?.status ?? lama.status, 20),
+              bersihkanTeks(body?.catatan ?? lama.catatan, 1000),
+              pelaku.email,
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'daftar_periksa_legalitas', idTarget);
+          return responsMutasiOptimal(200, 'legalitas', idTarget, request, env);
+        }
+      }
+
+      // 12. Database Klien (/api/klien)
+      if (segmen[0] === 'api' && segmen[1] === 'klien') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:klien');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'klien');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results: daftarKlien } = sejakIso
+            ? await env.D1.prepare(`SELECT * FROM klien WHERE diperbarui_pada > ? ORDER BY diperbarui_pada DESC`).bind(sejakIso).all()
+            : await env.D1.prepare(`SELECT * FROM klien ORDER BY diperbarui_pada DESC`).all();
+          const kosongDelta = sejakIso && (daftarKlien || []).length === 0;
+          const { results: daftarRiwayat } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM riwayat_klien ORDER BY dibuat_pada DESC`).all();
+          const { results: daftarDok } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM dokumen_terkirim_klien ORDER BY tanggal_kirim DESC`).all();
+          const petaR = new Map();
+          const petaD = new Map();
+          for (const r of daftarRiwayat || []) {
+            if (!petaR.has(r.id_klien)) petaR.set(r.id_klien, []);
+            petaR.get(r.id_klien).push(r);
+          }
+          for (const d of daftarDok || []) {
+            if (!petaD.has(d.id_klien)) petaD.set(d.id_klien, []);
+            petaD.get(d.id_klien).push(d);
+          }
+          return await responsKoleksiOptimal(
+            request,
+            env,
+            'klien',
+            (daftarKlien || []).map((k) => ({
+              ...k,
+              riwayat_klien: petaR.get(k.id) || [],
+              dokumen_terkirim_klien: petaD.get(k.id) || [],
+            })),
+            sejakIso,
+            infoVersi,
+          );
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:klien');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const namaLokasi = bersihkanTeks(body?.nama_lokasi, 160);
+          if (!namaLokasi) return responsJson(400, { ok: false, pesan: 'nama_lokasi wajib diisi.' }, request, env);
+          const idBaru = buatId('kli');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO klien (id, nama_lokasi, kategori, industri, kota_provinsi, alamat_singkat, kontak_pic_ringkas, situs_web, telepon_perusahaan, whatsapp_perusahaan, email_perusahaan, nama_pic, jabatan_pic, whatsapp_pic, email_pic, divisi_minat, status_pipeline, estimasi_nilai_juta_rp, garis_lintang, garis_bujur, catatan_lapangan, dibuat_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              namaLokasi,
+              bersihkanTeks(body?.kategori || 'lead', 40),
+              bersihkanTeks(body?.industri || 'Umum', 100),
+              bersihkanTeks(body?.kota_provinsi || '-', 120),
+              bersihkanTeks(body?.alamat_singkat, 300),
+              bersihkanTeks(body?.kontak_pic_ringkas, 200),
+              validasiUrlHttps(body?.situs_web),
+              bersihkanTeks(body?.telepon_perusahaan, 40) || null,
+              bersihkanTeks(body?.whatsapp_perusahaan, 40) || null,
+              bersihkanTeks(body?.email_perusahaan, 120) || null,
+              bersihkanTeks(body?.nama_pic, 120) || null,
+              bersihkanTeks(body?.jabatan_pic, 120) || null,
+              bersihkanTeks(body?.whatsapp_pic, 40) || null,
+              bersihkanTeks(body?.email_pic, 120) || null,
+              bersihkanTeks(body?.divisi_minat || 'gmg_technology', 30),
+              bersihkanTeks(body?.status_pipeline || 'prospek_baru', 40),
+              validasiAngkaBulat(body?.estimasi_nilai_juta_rp || 0, 0) || 0,
+              Number.isFinite(Number(body?.garis_lintang)) ? Number(body.garis_lintang) : null,
+              Number.isFinite(Number(body?.garis_bujur)) ? Number(body.garis_bujur) : null,
+              bersihkanTeks(body?.catatan_lapangan, 2000),
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'klien', idBaru, { nama_lokasi: namaLokasi });
+          return responsMutasiOptimal(201, 'klien', idBaru, request, env, waktu);
+        }
+        if (idTarget && segmen[3] === 'riwayat' && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:klien');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const idRiwayat = buatId('rkl');
+          await env.D1.prepare(
+            `INSERT INTO riwayat_klien (id, id_klien, judul, detail, kategori, tanggal, respon, oleh_nama, dibuat_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idRiwayat,
+              idTarget,
+              bersihkanTeks(body?.judul || 'Aktivitas', 160),
+              bersihkanTeks(body?.detail, 2000),
+              bersihkanTeks(body?.kategori || 'Catatan Aktivitas', 80),
+              bersihkanTeks(body?.tanggal || sekarangIso().slice(0, 10), 20),
+              body?.respon ? bersihkanTeks(body.respon, 500) : null,
+              pelaku.nama_lengkap,
+              sekarangIso(),
+            )
+            .run();
+          return responsMutasiOptimal(201, 'klien', idRiwayat, request, env);
+        }
+        if (idTarget && segmen[3] === 'dokumen' && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:klien');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const idDok = buatId('dkl');
+          await env.D1.prepare(
+            `INSERT INTO dokumen_terkirim_klien (id, id_klien, nama_berkas, kategori_dokumen, tanggal_kirim, catatan, tautan_eksternal, nama_berkas_lampiran, tipe_mime, ukuran_byte, dikirim_oleh_nama, dibuat_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idDok,
+              idTarget,
+              bersihkanTeks(body?.nama_berkas || 'Dokumen', 160),
+              bersihkanTeks(body?.kategori_dokumen || 'Lainnya', 60),
+              bersihkanTeks(body?.tanggal_kirim || sekarangIso().slice(0, 10), 20),
+              bersihkanTeks(body?.catatan, 1000),
+              validasiUrlHttps(body?.tautan_eksternal),
+              body?.nama_berkas_lampiran ? bersihkanTeks(body.nama_berkas_lampiran, 140) : null,
+              body?.tipe_mime ? bersihkanTeks(body.tipe_mime, 100) : null,
+              body?.ukuran_byte ? validasiAngkaBulat(body.ukuran_byte, 0) : null,
+              pelaku.nama_lengkap,
+              sekarangIso(),
+            )
+            .run();
+          return responsMutasiOptimal(201, 'klien', idDok, request, env);
+        }
+        if (idTarget && !segmen[3] && (metode === 'PUT' || metode === 'PATCH')) {
+          const err = tolakJikaTidakBerizin('tulis:klien');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const lama = await env.D1.prepare(`SELECT * FROM klien WHERE id = ? LIMIT 1`).bind(idTarget).first();
+          if (!lama) return responsJson(404, { ok: false, pesan: 'Klien tidak ditemukan.' }, request, env);
+          await env.D1.prepare(
+            `UPDATE klien SET nama_lokasi = ?, kategori = ?, industri = ?, kota_provinsi = ?, status_pipeline = ?, estimasi_nilai_juta_rp = ?, catatan_lapangan = ?, diperbarui_pada = ? WHERE id = ?`,
+          )
+            .bind(
+              bersihkanTeks(body?.nama_lokasi ?? lama.nama_lokasi, 160),
+              bersihkanTeks(body?.kategori ?? lama.kategori, 40),
+              bersihkanTeks(body?.industri ?? lama.industri, 100),
+              bersihkanTeks(body?.kota_provinsi ?? lama.kota_provinsi, 120),
+              bersihkanTeks(body?.status_pipeline ?? lama.status_pipeline, 40),
+              validasiAngkaBulat(body?.estimasi_nilai_juta_rp ?? lama.estimasi_nilai_juta_rp, 0) ?? lama.estimasi_nilai_juta_rp,
+              bersihkanTeks(body?.catatan_lapangan ?? lama.catatan_lapangan, 2000),
+              sekarangIso(),
+              idTarget,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'ubah', 'klien', idTarget);
+          return responsMutasiOptimal(200, 'klien', idTarget, request, env);
+        }
+        if (idTarget && !segmen[3] && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:klien');
+          if (err) return err;
+          await env.D1.prepare(`DELETE FROM klien WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'klien', idTarget);
+          return responsMutasiOptimal(200, 'klien', idTarget, request, env);
+        }
+      }
+
+      // 13. Database Layanan Pelanggan (/api/layanan-pelanggan)
+      if (segmen[0] === 'api' && segmen[1] === 'layanan-pelanggan') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:layanan_pelanggan');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'layanan_pelanggan');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results: pelanggan } = sejakIso
+            ? await env.D1.prepare(`SELECT * FROM pelanggan_solusi WHERE diperbarui_pada > ? ORDER BY diperbarui_pada DESC`).bind(sejakIso).all()
+            : await env.D1.prepare(`SELECT * FROM pelanggan_solusi ORDER BY diperbarui_pada DESC`).all();
+          const kosongDelta = sejakIso && (pelanggan || []).length === 0;
+          const { results: layanan } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM layanan_pelanggan`).all();
+          const { results: riwayat } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM riwayat_layanan_pelanggan ORDER BY dibuat_pada DESC`).all();
+          const petaR = new Map();
+          for (const r of riwayat || []) {
+            if (!petaR.has(r.id_layanan_pelanggan)) petaR.set(r.id_layanan_pelanggan, []);
+            petaR.get(r.id_layanan_pelanggan).push(r);
+          }
+          const petaL = new Map();
+          for (const l of layanan || []) {
+            if (!petaL.has(l.id_pelanggan)) petaL.set(l.id_pelanggan, []);
+            petaL.get(l.id_pelanggan).push({ ...l, riwayat: petaR.get(l.id) || [] });
+          }
+          return await responsKoleksiOptimal(
+            request,
+            env,
+            'layanan_pelanggan',
+            (pelanggan || []).map((p) => ({ ...p, layanan: petaL.get(p.id) || [] })),
+            sejakIso,
+            infoVersi,
+          );
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:layanan_pelanggan');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const nama = bersihkanTeks(body?.nama_pelanggan, 160);
+          if (!nama) return responsJson(400, { ok: false, pesan: 'nama_pelanggan wajib diisi.' }, request, env);
+          const idBaru = buatId('plg');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO pelanggan_solusi (id, nama_pelanggan, industri_perusahaan, kontak, nama_pic, jabatan_pic, catatan_umum, dibuat_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              nama,
+              bersihkanTeks(body?.industri_perusahaan || 'Umum', 100),
+              bersihkanTeks(body?.kontak, 160),
+              bersihkanTeks(body?.nama_pic, 120),
+              bersihkanTeks(body?.jabatan_pic, 120),
+              bersihkanTeks(body?.catatan_umum, 1500),
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'pelanggan_solusi', idBaru, { nama_pelanggan: nama });
+          return responsMutasiOptimal(201, 'layanan_pelanggan', idBaru, request, env, waktu);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:layanan_pelanggan');
+          if (err) return err;
+          await env.D1.prepare(`DELETE FROM pelanggan_solusi WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'pelanggan_solusi', idTarget);
+          return responsMutasiOptimal(200, 'layanan_pelanggan', idTarget, request, env);
+        }
+      }
+
+      // 14. Database Mitra / Prinsipal (/api/mitra)
+      if (segmen[0] === 'api' && segmen[1] === 'mitra') {
+        const idTarget = segmen[2];
+        if (!idTarget && metode === 'GET') {
+          const err = tolakJikaTidakBerizin('baca:mitra');
+          if (err) return err;
+          const sejakIso = bersihkanParameterSejak(url.searchParams.get('sejak'));
+          const infoVersi = await ambilInfoVersiModul(env, 'mitra');
+          if (!sejakIso && infoVersi && cocokEtag(request, infoVersi.etag)) {
+            return responsNotModified(request, env, infoVersi.etag, {
+              'X-GMG-Sync-Version': String(infoVersi.versi),
+            });
+          }
+          const { results: mitra } = sejakIso
+            ? await env.D1.prepare(`SELECT * FROM mitra WHERE diperbarui_pada > ? ORDER BY diperbarui_pada DESC`).bind(sejakIso).all()
+            : await env.D1.prepare(`SELECT * FROM mitra ORDER BY diperbarui_pada DESC`).all();
+          const kosongDelta = sejakIso && (mitra || []).length === 0;
+          const { results: produk } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM produk_mitra ORDER BY diperbarui_pada DESC`).all();
+          const { results: riwayat } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM riwayat_mitra ORDER BY dibuat_pada DESC`).all();
+          const { results: dok } = kosongDelta
+            ? { results: [] }
+            : await env.D1.prepare(`SELECT * FROM dokumen_terkirim_mitra ORDER BY tanggal_kirim DESC`).all();
+          const petaP = new Map();
+          const petaR = new Map();
+          const petaD = new Map();
+          for (const p of produk || []) {
+            if (!petaP.has(p.id_mitra)) petaP.set(p.id_mitra, []);
+            petaP.get(p.id_mitra).push(p);
+          }
+          for (const r of riwayat || []) {
+            if (!petaR.has(r.id_mitra)) petaR.set(r.id_mitra, []);
+            petaR.get(r.id_mitra).push(r);
+          }
+          for (const d of dok || []) {
+            if (!petaD.has(d.id_mitra)) petaD.set(d.id_mitra, []);
+            petaD.get(d.id_mitra).push(d);
+          }
+          return await responsKoleksiOptimal(
+            request,
+            env,
+            'mitra',
+            (mitra || []).map((m) => ({
+              ...m,
+              produk_mitra: petaP.get(m.id) || [],
+              riwayat_mitra: petaR.get(m.id) || [],
+              dokumen_terkirim_mitra: petaD.get(m.id) || [],
+            })),
+            sejakIso,
+            infoVersi,
+          );
+        }
+        if (!idTarget && metode === 'POST') {
+          const err = tolakJikaTidakBerizin('tulis:mitra');
+          if (err) return err;
+          const body = await bacaJsonAman(request);
+          const nama = bersihkanTeks(body?.nama_mitra, 160);
+          if (!nama) return responsJson(400, { ok: false, pesan: 'nama_mitra wajib diisi.' }, request, env);
+          const idBaru = buatId('mtr');
+          const waktu = sekarangIso();
+          await env.D1.prepare(
+            `INSERT INTO mitra (id, nama_mitra, kategori_utama, tingkat_kemitraan, status_kerjasama, kota_negara, kontak_ringkas, catatan_umum, dibuat_oleh_nama, dibuat_pada, diperbarui_pada)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              idBaru,
+              nama,
+              bersihkanTeks(body?.kategori_utama || 'IT & Infrastruktur', 100),
+              bersihkanTeks(body?.tingkat_kemitraan || 'supplier_langsung', 40),
+              bersihkanTeks(body?.status_kerjasama || 'lead', 20),
+              bersihkanTeks(body?.kota_negara || '-', 120),
+              bersihkanTeks(body?.kontak_ringkas, 200),
+              bersihkanTeks(body?.catatan_umum, 2000),
+              pelaku.nama_lengkap,
+              waktu,
+              waktu,
+            )
+            .run();
+          await catatLogAudit(env, pelaku, 'tambah', 'mitra', idBaru, { nama_mitra: nama });
+          return responsMutasiOptimal(201, 'mitra', idBaru, request, env, waktu);
+        }
+        if (idTarget && metode === 'DELETE') {
+          const err = tolakJikaTidakBerizin('tulis:mitra');
+          if (err) return err;
+          await env.D1.prepare(`DELETE FROM mitra WHERE id = ?`).bind(idTarget).run();
+          await catatLogAudit(env, pelaku, 'hapus', 'mitra', idTarget);
+          return responsMutasiOptimal(200, 'mitra', idTarget, request, env);
+        }
+      }
+
+      return responsJson(
+        404,
+        { ok: false, pesan: 'Endpoint tidak ditemukan.' },
+        request,
+        env,
+      );
+    } catch (err) {
+      return responsJson(
+        500,
+        { ok: false, pesan: 'Terjadi kesalahan internal pada server Worker.' },
+        request,
+        env,
+      );
+    }
+  },
+};
