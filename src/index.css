@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+/* Scrollbar terkandung pada area layout agar tidak melewati header */
+.gmg-layout-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--warna-border-kuat, #404957) transparent;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--warna-border-kuat, #404957);
+  border-radius: 9999px;
+}
+
+.gmg-layout-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--warna-aksen-emas, #c9a96a);
+}
+
+input:not([type="checkbox"]):not([type="radio"]):focus,
+input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+textarea:focus,
+textarea:focus-visible,
+select:focus,
+select:focus-visible {
+  outline: none;
+}

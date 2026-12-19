@@ -1,0 +1,559 @@
+import type { Route } from './+types/route';
+import {
+  buildForwardedWorkerAuthHeaders,
+  buildWorkerEndpointUrl,
+  fetchWorkerHealthStatus,
+  getCloudflareWorkerUrl,
+} from '@/lib/cloudflare/worker-client';
+import {
+  buildGoogleEmbedUrl,
+  buildGoogleViewUrl,
+  validateGoogleAppsScriptUrl,
+} from '@/lib/utilitas/google-workspace';
+import {
+  assertAdminPermission,
+  verifyAdminSessionFromRequest,
+} from '@/services/admin-auth';
+import { verifySameOriginRequest } from '@/services/kontak-handler';
+import type { DokumenFilingTipe } from '@/types/blueprint';
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_BASE64_LENGTH = Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 64;
+const GOOGLE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+const ALLOWED_UPLOAD_MIME_RE =
+  /^(application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|text\/(plain|csv)|image\/(png|jpeg|webp|gif))$/i;
+
+const READ_ACTIONS = new Set(['ping', 'list', 'get', 'read_doc', 'read_sheet']);
+const WRITE_ACTIONS = new Set([
+  'create_folder',
+  'create_doc',
+  'create_sheet',
+  'update_doc',
+  'update_sheet',
+  'upload',
+  'rename',
+  'move',
+  'delete',
+]);
+
+interface UpstreamFile {
+  id?: unknown;
+  fileId?: unknown;
+  name?: unknown;
+  mimeType?: unknown;
+  kind?: unknown;
+  category?: unknown;
+  sizeBytes?: unknown;
+  url?: unknown;
+  embedUrl?: unknown;
+  createdAtIso?: unknown;
+  updatedAtIso?: unknown;
+}
+
+function jsonResponse(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, private',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+function getAppsScriptConfig() {
+  const url = validateGoogleAppsScriptUrl(process.env['GOOGLE-APPS-SCRIPT-URL']);
+  const token = (process.env.GOOGLE_APPS_SCRIPT_TOKEN ?? '').trim();
+  return {
+    configured: Boolean(url),
+    url,
+    token,
+  };
+}
+
+function sanitizeSafeGoogleUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'docs.google.com' && host !== 'drive.google.com') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeUpstreamFile(raw: UpstreamFile | null | undefined) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawId =
+    typeof raw.fileId === 'string' && raw.fileId.trim()
+      ? raw.fileId
+      : typeof raw.id === 'string'
+        ? raw.id
+        : '';
+  const fileId = rawId.trim();
+  if (!GOOGLE_FILE_ID_RE.test(fileId)) return null;
+
+  const rawKind =
+    typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : 'file';
+  const kind: DokumenFilingTipe =
+    rawKind === 'docs' || rawKind === 'sheets' ? rawKind : 'file';
+
+  const canonicalUrl = buildGoogleViewUrl(fileId, kind);
+  const canonicalEmbedUrl = buildGoogleEmbedUrl(fileId, kind);
+
+  return {
+    fileId,
+    name:
+      typeof raw.name === 'string' && raw.name.trim()
+        ? raw.name.trim().slice(0, 140)
+        : 'Dokumen Tanpa Judul',
+    mimeType:
+      typeof raw.mimeType === 'string' && raw.mimeType.trim()
+        ? raw.mimeType.trim().slice(0, 120)
+        : null,
+    kind,
+    category:
+      typeof raw.category === 'string' && raw.category.trim()
+        ? raw.category.trim().slice(0, 80)
+        : 'Umum',
+    sizeBytes:
+      typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes)
+        ? Math.max(0, Math.round(raw.sizeBytes))
+        : null,
+    url: sanitizeSafeGoogleUrl(canonicalUrl) ?? sanitizeSafeGoogleUrl(raw.url),
+    embedUrl:
+      sanitizeSafeGoogleUrl(canonicalEmbedUrl) ??
+      sanitizeSafeGoogleUrl(raw.embedUrl),
+    createdAtIso:
+      typeof raw.createdAtIso === 'string' ? raw.createdAtIso : undefined,
+    updatedAtIso:
+      typeof raw.updatedAtIso === 'string' ? raw.updatedAtIso : undefined,
+  };
+}
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const session = verifyAdminSessionFromRequest(request);
+  const gate = assertAdminPermission(session, 'filing:read');
+  if (!gate.ok) {
+    return jsonResponse(gate.status, {
+      ok: false,
+      message: gate.message,
+    });
+  }
+
+  const workerUrl = getCloudflareWorkerUrl();
+  if (workerUrl) {
+    const health = await fetchWorkerHealthStatus();
+    return jsonResponse(200, {
+      ok: true,
+      mode: 'cloudflare_worker',
+      configured: Boolean(health?.gdriveSiap),
+      scriptPath: '/code/google.gs',
+      bundlePath: '/code/google.gs',
+    });
+  }
+
+  const cfg = getAppsScriptConfig();
+  return jsonResponse(200, {
+    ok: true,
+    mode: 'direct',
+    configured: cfg.configured,
+    scriptPath: '/code/google.gs',
+    bundlePath: '/code/google.gs',
+  });
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  if (!verifySameOriginRequest(request)) {
+    return jsonResponse(403, {
+      ok: false,
+      message: 'Permintaan ditolak karena asal permintaan tidak sah.',
+    });
+  }
+
+  const session = verifyAdminSessionFromRequest(request);
+  if (!session) {
+    return jsonResponse(401, {
+      ok: false,
+      message: 'Sesi admin tidak valid atau sudah berakhir.',
+    });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Format payload JSON tidak valid.',
+      });
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return jsonResponse(400, {
+      ok: false,
+      message: 'Permintaan tidak dapat dibaca sebagai JSON.',
+    });
+  }
+
+  const actionName =
+    typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+  const isRead = READ_ACTIONS.has(actionName);
+  const isWrite = WRITE_ACTIONS.has(actionName);
+  if (!isRead && !isWrite) {
+    return jsonResponse(400, {
+      ok: false,
+      message: 'Aksi Google Apps Script tidak dikenali.',
+    });
+  }
+
+  const gate = assertAdminPermission(
+    session,
+    isRead ? 'filing:read' : 'filing:write',
+  );
+  if (!gate.ok) {
+    return jsonResponse(gate.status, {
+      ok: false,
+      message: gate.message,
+    });
+  }
+
+  const workerGdriveEndpoint = buildWorkerEndpointUrl('/api/gdrive');
+  if (workerGdriveEndpoint) {
+    try {
+      const forwarded = await fetch(workerGdriveEndpoint, {
+        method: 'POST',
+        headers: buildForwardedWorkerAuthHeaders(request, {
+          'Content-Type': 'application/json; charset=utf-8',
+        }),
+        body: JSON.stringify(body),
+      });
+      const workerData = await forwarded.json().catch(() => null);
+      if (!workerData || typeof workerData !== 'object') {
+        return jsonResponse(502, {
+          ok: false,
+          configured: true,
+          message: 'Respons G-Drive dari Cloudflare Worker tidak dapat dibaca.',
+        });
+      }
+      return jsonResponse(forwarded.status, workerData);
+    } catch {
+      return jsonResponse(502, {
+        ok: false,
+        configured: true,
+        message: 'Gagal terhubung ke Cloudflare Worker untuk operasi G-Drive.',
+      });
+    }
+  }
+
+  const cfg = getAppsScriptConfig();
+  if (!cfg.configured) {
+    return jsonResponse(200, {
+      ok: false,
+      configured: false,
+      code: 'APPS_SCRIPT_NOT_CONFIGURED',
+      scriptPath: '/code/google.gs',
+      message:
+        'Google Apps Script belum dikonfigurasi pada Cloudflare Worker maupun server lokal.',
+    });
+  }
+
+  const upstreamPayload: Record<string, unknown> = {
+    action: actionName,
+  };
+  if (cfg.token) {
+    upstreamPayload.token = cfg.token;
+  }
+
+  if (actionName === 'create_folder') {
+    const category =
+      typeof body.category === 'string' && body.category.trim()
+        ? body.category.trim().slice(0, 80)
+        : typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim().slice(0, 80)
+          : '';
+    if (category.length < 2) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Nama folder wajib diisi minimal 2 karakter.',
+      });
+    }
+    upstreamPayload.category = category;
+    upstreamPayload.name = category;
+  } else if (actionName === 'create_doc' || actionName === 'create_sheet') {
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (title.length < 2 || title.length > 120) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Judul dokumen wajib diisi antara 2–120 karakter.',
+      });
+    }
+    const category =
+      typeof body.category === 'string' && body.category.trim()
+        ? body.category.trim().slice(0, 80)
+        : 'Umum';
+    upstreamPayload.title = title;
+    upstreamPayload.category = category;
+    if (actionName === 'create_doc' && typeof body.content === 'string') {
+      upstreamPayload.content = body.content.slice(0, 200000);
+    }
+    if (actionName === 'create_sheet' && Array.isArray(body.rows)) {
+      upstreamPayload.rows = body.rows.slice(0, 500);
+    }
+  } else if (actionName === 'get' || actionName === 'read_doc' || actionName === 'read_sheet') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID berkas Google Drive tidak valid.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+    if (actionName === 'read_sheet' && typeof body.sheetName === 'string' && body.sheetName.trim()) {
+      upstreamPayload.sheetName = body.sheetName.trim().slice(0, 100);
+    }
+  } else if (actionName === 'update_doc') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID dokumen Google Docs tidak valid.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+    upstreamPayload.content =
+      typeof body.content === 'string' ? body.content.slice(0, 200000) : '';
+    if (typeof body.title === 'string' && body.title.trim().length >= 2) {
+      upstreamPayload.title = body.title.trim().slice(0, 120);
+    }
+  } else if (actionName === 'update_sheet') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId) || !Array.isArray(body.rows)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID spreadsheet atau data baris tidak valid.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+    upstreamPayload.rows = body.rows.slice(0, 500);
+    if (typeof body.sheetName === 'string' && body.sheetName.trim()) {
+      upstreamPayload.sheetName = body.sheetName.trim().slice(0, 100);
+    }
+    if (typeof body.title === 'string' && body.title.trim().length >= 2) {
+      upstreamPayload.title = body.title.trim().slice(0, 120);
+    }
+  } else if (actionName === 'upload') {
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const fileName =
+      typeof body.fileName === 'string' ? body.fileName.trim() : '';
+    const mimeType =
+      typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+    const contentBase64 =
+      typeof body.contentBase64 === 'string' ? body.contentBase64.trim() : '';
+    const category =
+      typeof body.category === 'string' && body.category.trim()
+        ? body.category.trim().slice(0, 80)
+        : 'Umum';
+
+    if (title.length < 2 || title.length > 120) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Judul berkas wajib diisi antara 2–120 karakter.',
+      });
+    }
+    if (!ALLOWED_UPLOAD_MIME_RE.test(mimeType)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Format berkas tidak diizinkan untuk diunggah ke Google Drive.',
+      });
+    }
+    if (!contentBase64 || contentBase64.length > MAX_BASE64_LENGTH) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'Ukuran berkas tidak valid atau melebihi batas 10 MB.',
+      });
+    }
+
+    upstreamPayload.title = title;
+    upstreamPayload.fileName = (fileName || title).slice(0, 120);
+    upstreamPayload.mimeType = mimeType;
+    upstreamPayload.contentBase64 = contentBase64;
+    upstreamPayload.category = category;
+  } else if (actionName === 'rename') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId) || title.length < 2 || title.length > 120) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID berkas atau judul baru tidak valid.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+    upstreamPayload.title = title;
+    if (typeof body.category === 'string' && body.category.trim()) {
+      upstreamPayload.category = body.category.trim().slice(0, 80);
+    }
+  } else if (actionName === 'move') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    const category =
+      typeof body.category === 'string' ? body.category.trim().slice(0, 80) : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId) || category.length < 2) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID berkas dan folder kategori tujuan wajib diisi.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+    upstreamPayload.category = category;
+  } else if (actionName === 'delete') {
+    const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    if (!GOOGLE_FILE_ID_RE.test(fileId)) {
+      return jsonResponse(400, {
+        ok: false,
+        message: 'ID berkas Google Drive tidak valid.',
+      });
+    }
+    upstreamPayload.fileId = fileId;
+  }
+
+  try {
+    const upstream = await fetch(cfg.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      redirect: 'follow',
+      body: JSON.stringify(upstreamPayload),
+    });
+
+    const data = (await upstream.json().catch(() => null)) as {
+      ok?: boolean;
+      message?: string;
+      file?: UpstreamFile;
+      files?: UpstreamFile[];
+      items?: UpstreamFile[];
+      folder?: { id?: string; name?: string; url?: string };
+      content?: string;
+      rows?: unknown[];
+      sheetName?: string;
+      rowCount?: number;
+      fileId?: string;
+      rootFolderName?: string;
+      embedAccess?: string;
+    } | null;
+
+    if (!upstream.ok || !data) {
+      return jsonResponse(502, {
+        ok: false,
+        configured: true,
+        message:
+          'Tidak dapat membaca respons dari Google Apps Script. Pastikan deployment Web App aktif.',
+      });
+    }
+
+    if (!data.ok) {
+      return jsonResponse(400, {
+        ok: false,
+        configured: true,
+        message:
+          typeof data.message === 'string' && data.message.trim()
+            ? data.message.trim()
+            : 'Permintaan Google Apps Script gagal dijalankan.',
+      });
+    }
+
+    if (actionName === 'list') {
+      const rawList = Array.isArray(data.files)
+        ? data.files
+        : Array.isArray(data.items)
+          ? data.items
+          : [];
+      const files = rawList
+        .map((item) => normalizeUpstreamFile(item))
+        .filter((item): item is NonNullable<typeof item> => item !== null);
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        files,
+      });
+    }
+
+    if (actionName === 'ping') {
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        rootFolderName:
+          typeof data.rootFolderName === 'string'
+            ? data.rootFolderName
+            : undefined,
+        embedAccess:
+          typeof data.embedAccess === 'string' ? data.embedAccess : undefined,
+      });
+    }
+
+    if (actionName === 'create_folder') {
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        folder: data.folder ?? null,
+      });
+    }
+
+    if (actionName === 'read_doc') {
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        content: typeof data.content === 'string' ? data.content : '',
+        file: normalizeUpstreamFile(data.file),
+      });
+    }
+
+    if (actionName === 'read_sheet') {
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        sheetName:
+          typeof data.sheetName === 'string' ? data.sheetName : undefined,
+        rows: Array.isArray(data.rows) ? data.rows : [],
+        file: normalizeUpstreamFile(data.file),
+      });
+    }
+
+    if (actionName === 'delete') {
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        fileId:
+          typeof data.fileId === 'string' && GOOGLE_FILE_ID_RE.test(data.fileId)
+            ? data.fileId
+            : upstreamPayload.fileId,
+      });
+    }
+
+    const normalizedFile = normalizeUpstreamFile(data.file);
+    if (!normalizedFile) {
+      return jsonResponse(502, {
+        ok: false,
+        configured: true,
+        message: 'Respons berkas dari Google Apps Script tidak valid.',
+      });
+    }
+
+    return jsonResponse(200, {
+      ok: true,
+      configured: true,
+      file: normalizedFile,
+    });
+  } catch {
+    return jsonResponse(502, {
+      ok: false,
+      configured: true,
+      message: 'Gagal terhubung ke Google Apps Script Web App saat ini.',
+    });
+  }
+}
